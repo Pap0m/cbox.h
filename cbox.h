@@ -5,8 +5,12 @@
 
 #include <stddef.h>
 
+//====================================================================================
+// CBOX PUBLIC API
+//====================================================================================
+
 //------------------------------------------------------------------------------------
-// String Declaration
+// String
 //------------------------------------------------------------------------------------
 
 typedef struct {
@@ -14,47 +18,136 @@ typedef struct {
     size_t len;
 } CB_String;
 
-#define cb_str(s) cb_str_s(s)
-
-CB_String cb_str_s(const char *s);
+// Wraps a standard C string into a sized CB_String
+#define cb_str(s) cb__str_s(s)
+CB_String cb__str_s(const char *s);
 
 //------------------------------------------------------------------------------------
-// Array Data Structure Declaration
+// Dynamic Array
 //------------------------------------------------------------------------------------
+// The array API relies on a hidden header placed in memory just before the actual
+// array pointer. The user only ever sees a standard typed pointer (e.g., int*).
 
 typedef struct {
     size_t size;
     size_t capacity;
 } CB_ArrayHeader;
 
-// extract hidden header
+// Evaluates to the hidden header by doing pointer math backwards from the user's array pointer
 #define CB__ARRAY_HEADER(arr) ((CB_ArrayHeader *)((char *)(arr) - sizeof(CB_ArrayHeader)))
 
-#define cb_array_append(arr, value) CB__ARRAY_APPEND(arr, value)
-#define CB__ARRAY_APPEND(arr, value) do { \
-    (arr) = cb_array_grow_internal((arr), sizeof(*(arr))); \
-    (arr)[CB__ARRAY_HEADER(arr)->size++] = (value); \
-} while (0) \
+#define cb_array_size(arr) ((arr) ? CB__ARRAY_HEADER(arr)->size : 0)
 
-#define cb_array_append_many(arr, ...) CB__ARRAY_APPEND_MANY(arr, __VA_ARGS__)
-#define CB__ARRAY_APPEND_MANY(arr, ...) do { \
+// Safely iterates over the array. Uses a hidden __i variable to prevent shadowing,
+// and dynamically assigns the current element's address to the user's iterator pointer 'it'.
+#define cb_array_foreach(arr, it) \
+    for (size_t __i = 0; \
+         __i < cb_array_size(arr) && ((it) = &(arr)[__i], 1); \
+         ++__i)
+
+#define cb_array_append(arr, value) do { \
+    (arr) = cb__array_grow((arr), sizeof(*(arr))); \
+    (arr)[CB__ARRAY_HEADER(arr)->size++] = (value); \
+} while (0)
+
+#define cb_array_append_many(arr, ...) do { \
     typeof(*(arr)) _temp[] = { __VA_ARGS__ }; \
     size_t _count = sizeof(_temp) / sizeof(_temp[0]); \
     for (size_t _i = 0; _i < _count; ++_i) { \
         cb_array_append((arr), _temp[_i]); \
     } \
-} while (0) \
+} while (0)
 
-#define cb_array_size(arr) CB__ARRAY_SIZE(arr)
-#define CB__ARRAY_SIZE(arr) ((arr) ? CB__ARRAY_HEADER(arr)->size : 0)
+#define cb_array_free(arr) do { \
+    if (arr) free(CB__ARRAY_HEADER(arr)); \
+} while (0)
 
-#define cb_array_free(arr) CB__ARRAY_FREE(arr)
-#define CB__ARRAY_FREE(arr) do { if (arr) free(CB__ARRAY_HEADER(arr)); } while (0)
 
-// Private Declaration
-//--------------------------------------------------------------------------------------
-void *cb_array_grow_internal(void *array, size_t elem_size);
+//------------------------------------------------------------------------------------
+// Singly Linked List
+//------------------------------------------------------------------------------------
+// Similar to the array, the user holds a typed pointer. The actual data structure
+// metadata (head, tail, size) is stored in a hidden CB_ListHeader.
 
+typedef struct CB_Node CB_Node;
+typedef struct CB_ListHeader CB_ListHeader;
+
+struct CB_Node {
+    CB_Node *next;
+};
+
+struct CB_ListHeader {
+    CB_Node *head;
+    CB_Node *tail;
+    size_t size;
+};
+
+#define CB__LIST_HEADER(lst) ((CB_ListHeader *)(lst))
+
+#define cb_list_size(lst) ((lst) ? CB__LIST_HEADER(lst)->size : 0)
+
+// Retrieves a properly typed pointer to the first element's data
+#define cb_list_front(lst) \
+    (((lst) && CB__LIST_HEADER(lst)->head) ? (typeof(lst))(CB__LIST_HEADER(lst)->head + 1) : NULL)
+
+// Retrieves a properly typed pointer to the last element's data
+#define cb_list_back(lst) \
+    (((lst) && CB__LIST_HEADER(lst)->tail) ? (typeof(lst))(CB__LIST_HEADER(lst)->tail + 1) : NULL)
+
+#define cb_list_foreach(lst, it) \
+    for (CB_Node *__curr = (lst) ? CB__LIST_HEADER(lst)->head : NULL; \
+         __curr != NULL && ((it) = (typeof(lst))(__curr + 1), 1); \
+         __curr = __curr->next)
+
+#define cb_list_push_front(lst, val) do { \
+    typeof(*(lst)) __tmp = (val); \
+    (lst) = cb__list_grow_front((lst), &__tmp, sizeof(*(lst))); \
+} while (0)
+
+#define cb_list_push_back(lst, val) do { \
+    typeof(*(lst)) __tmp = (val); \
+    (lst) = cb__list_grow_back((lst), &__tmp, sizeof(*(lst))); \
+} while (0)
+
+#define cb_list_pop_front(lst) do { \
+    (lst) = cb__list_shrink_front((lst)); \
+} while (0)
+
+#define cb_list_pop_back(lst) do { \
+    (lst) = cb__list_shrink_back((lst)); \
+} while (0)
+
+#define cb_list_free(lst) do { \
+    if (lst) { \
+        CB_ListHeader *__header = CB__LIST_HEADER(lst); \
+        CB_Node *__curr = __header->head; \
+        while (__curr) { \
+            CB_Node *__next = __curr->next; \
+            free(__curr); \
+            __curr = __next; \
+        } \
+        free(__header); \
+        (lst) = NULL; \
+    } \
+} while (0)
+
+
+//====================================================================================
+// CBOX INTERNAL DECLARATIONS
+//====================================================================================
+// These are not meant to be called directly by the user.
+
+void *cb__array_grow(void *array, size_t elem_size);
+void *cb__list_grow_back(void *lst, const void *data_ptr, const size_t elem_size);
+void *cb__list_grow_front(void *lst, const void *data_ptr, const size_t elem_size);
+void *cb__list_shrink_front(void *lst);
+void *cb__list_shrink_back(void *lst);
+
+#endif // CBOX_H_
+
+//====================================================================================
+// CBOX IMPLEMENTATION
+//====================================================================================
 #ifdef CBOX_IMPLEMENTATION
 
 #include <string.h>
@@ -64,31 +157,30 @@ void *cb_array_grow_internal(void *array, size_t elem_size);
 // String Implementation
 //------------------------------------------------------------------------------------
 
-CB_String cb_str_s(const char *s) {
+CB_String cb__str_s(const char *s) {
     CB_String str;
-    str.buf = (char *)s, str.len = (s == NULL) ? 0 : strlen(s);
+    str.buf = (char *)s;
+    str.len = (s == NULL) ? 0 : strlen(s);
     return str;
 }
 
 //------------------------------------------------------------------------------------
-// Array Data Structure Implementation
+// Array Implementation
 //------------------------------------------------------------------------------------
 
-void *cb_array_grow_internal(void *array, size_t elem_size) {
+void *cb__array_grow(void *array, size_t elem_size) {
     if (array == NULL) {
         size_t initial_cap = 128;
-        // or?: cb_arrayh_t *array_header = calloc(1, sizeof(cb_arrayh_t) + initial_cap * elem_size);
         CB_ArrayHeader *header = calloc(1, sizeof(CB_ArrayHeader) + initial_cap * elem_size);
         if (header == NULL) return NULL;
         header->size = 0;
         header->capacity = initial_cap;
-        return (void *)(header + 1);
+        return (void *)(header + 1); // Return pointer to the data section
     }
 
     CB_ArrayHeader *header = CB__ARRAY_HEADER(array);
     if (header->size >= header->capacity) {
         size_t new_cap = header->capacity << 1;
-
         CB_ArrayHeader *temp = realloc(header, sizeof(CB_ArrayHeader) + new_cap * elem_size);
         if (temp == NULL) return NULL;
         header = temp;
@@ -97,6 +189,108 @@ void *cb_array_grow_internal(void *array, size_t elem_size) {
     return (void *)(header + 1);
 }
 
-#endif // CBOX_IMPLEMENTATION
+//------------------------------------------------------------------------------------
+// Linked List Implementation
+//------------------------------------------------------------------------------------
 
-#endif // CBOX_H_
+void *cb__list_grow_front(void *lst, const void *data_ptr, const size_t elem_size) {
+    CB_ListHeader *__header = (CB_ListHeader *)lst;
+    if (__header == NULL) {
+        __header = calloc(1, sizeof(CB_ListHeader));
+        if (__header == NULL) return NULL;
+        __header->head = NULL;
+        __header->tail = NULL;
+        __header->size = 0;
+    }
+
+    // Allocate node + space for the user's data payload
+    CB_Node *__new = calloc(1, sizeof(CB_Node) + elem_size);
+    if (__new == NULL) return __header;
+    __new->next = NULL;
+    void *__data_ptr = (__new + 1);
+    memcpy(__data_ptr, data_ptr, elem_size);
+
+    if (__header->size == 0) {
+        __header->head = __new;
+        __header->tail = __new;
+    } else {
+        __new->next = __header->head;
+        __header->head = __new;
+    }
+    __header->size++;
+
+    return __header;
+}
+
+void *cb__list_grow_back(void *lst, const void *data_ptr, const size_t elem_size) {
+    CB_ListHeader *__header = (CB_ListHeader *)lst;
+    if (__header == NULL) {
+        __header = calloc(1, sizeof(CB_ListHeader));
+        if (__header == NULL) return NULL;
+        __header->head = NULL;
+        __header->tail = NULL;
+        __header->size = 0;
+    }
+
+    CB_Node *__new = calloc(1, sizeof(CB_Node) + elem_size);
+    if (__new == NULL) return __header;
+    __new->next = NULL;
+    void *__data_ptr = (__new + 1);
+    memcpy(__data_ptr, data_ptr, elem_size);
+
+    if (__header->size == 0) {
+        __header->head = __new;
+        __header->tail = __new;
+    } else {
+        __header->tail->next = __new;
+        __header->tail = __new;
+    }
+    __header->size++;
+
+    return __header;
+}
+
+void *cb__list_shrink_front(void *lst) {
+    CB_ListHeader *__header = (CB_ListHeader *)lst;
+    if (__header == NULL || __header->size == 0) return __header;
+
+    CB_Node *__old = __header->head;
+    __header->head = __old->next;
+    __old->next = NULL;
+
+    if (__header->head == NULL) __header->tail = NULL;
+
+    free(__old);
+    __header->size--;
+
+    return __header;
+}
+
+void *cb__list_shrink_back(void *lst) {
+    CB_ListHeader *__header = (CB_ListHeader *)lst;
+    if (__header == NULL || __header->size == 0) return __header;
+
+    // Fast path for single element to avoid traversing/segfaulting
+    if (__header->head == __header->tail) {
+        free(__header->tail);
+        __header->head = NULL;
+        __header->tail = NULL;
+        __header->size = 0;
+        return __header;
+    }
+
+    // O(N) traversal for Singly Linked List pop_back
+    CB_Node *__old = __header->head;
+    while (__old->next != __header->tail) {
+        __old = __old->next;
+    }
+
+    free(__header->tail);
+    __old->next = NULL;
+    __header->tail = __old;
+    __header->size--;
+
+    return __header;
+}
+
+#endif // CBOX_IMPLEMENTATION
