@@ -69,16 +69,16 @@ typedef struct {
 // Similar to the array, the user holds a typed pointer. The actual data structure
 // metadata (head, tail, size) is stored in a hidden CB_ListHeader.
 
-typedef struct CB_Node CB_Node;
+typedef struct CB_ListNode CB_ListNode;
 typedef struct CB_ListHeader CB_ListHeader;
 
-struct CB_Node {
-    CB_Node *next;
+struct CB_ListNode {
+    CB_ListNode *next;
 };
 
 struct CB_ListHeader {
-    CB_Node *head;
-    CB_Node *tail;
+    CB_ListNode *head;
+    CB_ListNode *tail;
     size_t size;
 };
 
@@ -95,7 +95,7 @@ struct CB_ListHeader {
     (((lst) && CB__LIST_HEADER(lst)->tail) ? (typeof(lst))(CB__LIST_HEADER(lst)->tail + 1) : NULL)
 
 #define cb_list_foreach(lst, it) \
-    for (CB_Node *__curr = (lst) ? CB__LIST_HEADER(lst)->head : NULL; \
+    for (CB_ListNode *__curr = (lst) ? CB__LIST_HEADER(lst)->head : NULL; \
          __curr != NULL && ((it) = (typeof(lst))(__curr + 1), 1); \
          __curr = __curr->next)
 
@@ -120,9 +120,9 @@ struct CB_ListHeader {
 #define cb_list_free(lst) do { \
     if (lst) { \
         CB_ListHeader *__header = CB__LIST_HEADER(lst); \
-        CB_Node *__curr = __header->head; \
+        CB_ListNode *__curr = __header->head; \
         while (__curr) { \
-            CB_Node *__next = __curr->next; \
+            CB_ListNode *__next = __curr->next; \
             free(__curr); \
             __curr = __next; \
         } \
@@ -131,6 +131,74 @@ struct CB_ListHeader {
     } \
 } while (0)
 
+//------------------------------------------------------------------------------------
+// Doubly Linked List
+//------------------------------------------------------------------------------------
+
+typedef struct CB_DListNode CB_DListNode;
+typedef struct CB_DListHeader CB_DListHeader;
+
+struct CB_DListNode {
+    CB_DListNode *next;
+    CB_DListNode *prev;
+};
+
+struct CB_DListHeader {
+    CB_DListNode *head;
+    CB_DListNode *tail;
+    size_t size;
+};
+
+#define CB__DLIST_HEADER(dlst) ((CB_DListHeader *)(dlst))
+
+#define cb_dlist_size(dlst) ((dlst) ? CB__DLIST_HEADER(dlst)->size : 0)
+
+// Retrieves a properly typed pointer to the first element's data
+#define cb_dlist_front(dlst) \
+    (((dlst) && CB__DLIST_HEADER(dlst)->head) ? (typeof(dlst))(CB__DLIST_HEADER(dlst)->head + 1) : NULL)
+
+// Retrieves a properly typed pointer to the last element's data
+#define cb_dlist_back(dlst) \
+    (((dlst) && CB__DLIST_HEADER(dlst)->tail) ? (typeof(dlst))(CB__DLIST_HEADER(dlst)->tail + 1) : NULL)
+
+#define cb_dlist_foreach(dlst, it) \
+    for (CB_DListNode *__curr = (dlst) ? CB__DLIST_HEADER(dlst)->head : NULL; \
+         __curr != NULL && ((it) = (typeof(dlst))(__curr + 1), 1); \
+         __curr = __curr->next)
+
+#define cb_dlist_push_front(dlst, val) do { \
+        typeof(*(dlst)) __tmp = (val); \
+        (dlst) = cb__dlist_grow_front((dlst), &__tmp, sizeof(*(dlst))); \
+    } while (0)
+
+#define cb_dlist_push_back(dlst, val) do { \
+        typeof(*(dlst)) __tmp = (val); \
+        (dlst) = cb__dlist_grow_back((dlst), &__tmp, sizeof(*(dlst))); \
+    } while (0)
+
+#define cb_dlist_pop_front(dlst) do { \
+        (dlst) = cb__dlist_shrink_front((dlst)); \
+    } while (0)
+
+#define cb_dlist_pop_back(dlst) do { \
+        (dlst) = cb__dlist_shrink_back((dlst)); \
+    } while (0)
+
+#define cb_dlist_free(dlst) do { \
+    if (dlst) { \
+        CB_DListHeader *__header = CB__DLIST_HEADER(dlst); \
+        CB_DListNode *__curr = __header->head; \
+        while (__curr) { \
+            CB_DListNode *__next = __curr->next; \
+            free(__curr); \
+            __curr = __next; \
+        } \
+        free(__header); \
+        (dlst) = NULL; \
+    } \
+} while (0)
+
+
 
 //====================================================================================
 // CBOX INTERNAL DECLARATIONS
@@ -138,10 +206,14 @@ struct CB_ListHeader {
 // These are not meant to be called directly by the user.
 
 void *cb__array_grow(void *array, size_t elem_size);
-void *cb__list_grow_back(void *lst, const void *data_ptr, const size_t elem_size);
-void *cb__list_grow_front(void *lst, const void *data_ptr, const size_t elem_size);
-void *cb__list_shrink_front(void *lst);
-void *cb__list_shrink_back(void *lst);
+void *cb__list_grow_back(void *list, const void *data_ptr, const size_t elem_size);
+void *cb__list_grow_front(void *list, const void *data_ptr, const size_t elem_size);
+void *cb__list_shrink_front(void *list);
+void *cb__list_shrink_back(void *list);
+void *cb__dlist_grow_back(void *dlist, const void *data_ptr, const size_t elem_size);
+void *cb__dlist_grow_front(void *dlist, const void *data_ptr, const size_t elem_size);
+void *cb__dlist_shrink_front(void *dlist);
+void *cb__dlist_shrink_back(void *dlist);
 
 #endif // CBOX_H_
 
@@ -193,8 +265,8 @@ void *cb__array_grow(void *array, size_t elem_size) {
 // Linked List Implementation
 //------------------------------------------------------------------------------------
 
-void *cb__list_grow_front(void *lst, const void *data_ptr, const size_t elem_size) {
-    CB_ListHeader *__header = (CB_ListHeader *)lst;
+void *cb__list_grow_front(void *list, const void *data_ptr, const size_t elem_size) {
+    CB_ListHeader *__header = (CB_ListHeader *)list;
     if (__header == NULL) {
         __header = calloc(1, sizeof(CB_ListHeader));
         if (__header == NULL) return NULL;
@@ -204,7 +276,7 @@ void *cb__list_grow_front(void *lst, const void *data_ptr, const size_t elem_siz
     }
 
     // Allocate node + space for the user's data payload
-    CB_Node *__new = calloc(1, sizeof(CB_Node) + elem_size);
+    CB_ListNode *__new = calloc(1, sizeof(CB_ListNode) + elem_size);
     if (__new == NULL) return __header;
     __new->next = NULL;
     void *__data_ptr = (__new + 1);
@@ -222,8 +294,8 @@ void *cb__list_grow_front(void *lst, const void *data_ptr, const size_t elem_siz
     return __header;
 }
 
-void *cb__list_grow_back(void *lst, const void *data_ptr, const size_t elem_size) {
-    CB_ListHeader *__header = (CB_ListHeader *)lst;
+void *cb__list_grow_back(void *list, const void *data_ptr, const size_t elem_size) {
+    CB_ListHeader *__header = (CB_ListHeader *)list;
     if (__header == NULL) {
         __header = calloc(1, sizeof(CB_ListHeader));
         if (__header == NULL) return NULL;
@@ -232,7 +304,7 @@ void *cb__list_grow_back(void *lst, const void *data_ptr, const size_t elem_size
         __header->size = 0;
     }
 
-    CB_Node *__new = calloc(1, sizeof(CB_Node) + elem_size);
+    CB_ListNode *__new = calloc(1, sizeof(CB_ListNode) + elem_size);
     if (__new == NULL) return __header;
     __new->next = NULL;
     void *__data_ptr = (__new + 1);
@@ -250,11 +322,11 @@ void *cb__list_grow_back(void *lst, const void *data_ptr, const size_t elem_size
     return __header;
 }
 
-void *cb__list_shrink_front(void *lst) {
-    CB_ListHeader *__header = (CB_ListHeader *)lst;
+void *cb__list_shrink_front(void *list) {
+    CB_ListHeader *__header = (CB_ListHeader *)list;
     if (__header == NULL || __header->size == 0) return __header;
 
-    CB_Node *__old = __header->head;
+    CB_ListNode *__old = __header->head;
     __header->head = __old->next;
     __old->next = NULL;
 
@@ -266,8 +338,8 @@ void *cb__list_shrink_front(void *lst) {
     return __header;
 }
 
-void *cb__list_shrink_back(void *lst) {
-    CB_ListHeader *__header = (CB_ListHeader *)lst;
+void *cb__list_shrink_back(void *list) {
+    CB_ListHeader *__header = (CB_ListHeader *)list;
     if (__header == NULL || __header->size == 0) return __header;
 
     // Fast path for single element to avoid traversing/segfaulting
@@ -280,7 +352,7 @@ void *cb__list_shrink_back(void *lst) {
     }
 
     // O(N) traversal for Singly Linked List pop_back
-    CB_Node *__old = __header->head;
+    CB_ListNode *__old = __header->head;
     while (__old->next != __header->tail) {
         __old = __old->next;
     }
@@ -288,6 +360,112 @@ void *cb__list_shrink_back(void *lst) {
     free(__header->tail);
     __old->next = NULL;
     __header->tail = __old;
+    __header->size--;
+
+    return __header;
+}
+
+//------------------------------------------------------------------------------------
+// Doubly Linked List Implementation
+//------------------------------------------------------------------------------------
+
+void *cb__dlist_grow_front(void *dlist, const void *data_ptr, const size_t elem_size) {
+    CB_DListHeader *__header = (CB_DListHeader *)dlist;
+    if (__header == NULL) {
+        __header = calloc(1, sizeof(CB_DListHeader));
+        if (__header == NULL) return NULL;
+        __header->head = NULL;
+        __header->tail = NULL;
+        __header->size = 0;
+    }
+
+    // Allocate node + space for the user's data payload
+    CB_DListNode *__new = calloc(1, sizeof(CB_DListNode) + elem_size);
+    if (__new == NULL) return __header;
+    __new->next = NULL;
+    __new->prev = NULL;
+
+    // Shift pointer forward to copy user data directly into the payload memory area
+    void *__data_ptr = (__new + 1);
+    memcpy(__data_ptr, data_ptr, elem_size);
+
+    if (__header->size == 0) {
+        __header->head = __new;
+        __header->tail = __new;
+    } else {
+        __new->next = __header->head;
+        __header->head->prev = __new;
+        __header->head = __new;
+    }
+    __header->size++;
+
+    return __header;
+}
+
+void *cb__dlist_grow_back(void *dlist, const void *data_ptr, const size_t elem_size) {
+    CB_DListHeader *__header = (CB_DListHeader *)dlist;
+    if (__header == NULL) {
+        __header = calloc(1, sizeof(CB_DListHeader));
+        if (__header == NULL) return NULL;
+        __header->head = NULL;
+        __header->tail = NULL;
+        __header->size = 0;
+    }
+
+    // Allocate node + space for the user's data payload
+    CB_DListNode *__new = calloc(1, sizeof(CB_DListNode) + elem_size);
+    if (__new == NULL) return __header;
+    __new->next = NULL;
+    __new->prev = NULL;
+    void *__data_ptr = (__new + 1);
+    memcpy(__data_ptr, data_ptr, elem_size);
+
+    if (__header->size == 0) {
+        __header->head = __new;
+        __header->tail = __new;
+    } else {
+        __new->prev = __header->tail;
+        __header->tail->next = __new;
+        __header->tail = __new;
+    }
+    __header->size++;
+
+    return __header;
+}
+
+void *cb__dlist_shrink_front(void *dlist) {
+    CB_DListHeader *__header = (CB_DListHeader *)dlist;
+    if (__header == NULL || __header->size == 0) return __header;
+
+    CB_DListNode *__old = __header->head;
+    __header->head = __old->next;
+    
+    if (__header->head != NULL) {
+        __header->head->prev = NULL;
+    } else {
+        __header->tail = NULL;
+    }
+
+    free(__old);
+    __header->size--;
+
+    return __header;
+}
+
+void *cb__dlist_shrink_back(void *dlist) {
+    CB_DListHeader *__header = (CB_DListHeader *)dlist;
+    if (__header == NULL || __header->size == 0) return __header;
+
+    CB_DListNode *__old = __header->tail;
+    __header->tail = __old->prev;
+
+    if (__header->tail != NULL) {
+        __header->tail->next = NULL;
+    } else {
+        __header->head = NULL;
+    }
+
+    free(__old);
     __header->size--;
 
     return __header;
