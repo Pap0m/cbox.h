@@ -34,9 +34,17 @@ typedef struct {
 } CB_ArrayHeader;
 
 // Evaluates to the hidden header by doing pointer math backwards from the user's array pointer
-#define CB__ARRAY_HEADER(arr) ((CB_ArrayHeader *)((char *)(arr) - sizeof(CB_ArrayHeader)))
+#define CB__ARRAY_HEADER(arr) ((arr) ? (CB_ArrayHeader *)((char *)(arr) - sizeof(CB_ArrayHeader)) : NULL)
 
 #define cb_array_size(arr) ((arr) ? CB__ARRAY_HEADER(arr)->size : 0)
+
+// Retrieves a properly typed pointer to the first element's data
+#define cb_array_front(arr) \
+    (((arr) && CB__ARRAY_HEADER(arr)->size > 0) ? &(arr)[0] : NULL)
+
+// Retrieves a properly typed pointer to the last element's data
+#define cb_array_back(arr) \
+    (((arr) && CB__ARRAY_HEADER(arr)->size > 0) ? &(arr)[CB__ARRAY_HEADER(arr)->size - 1] : NULL)
 
 // Safely iterates over the array. Uses a hidden __i variable to prevent shadowing,
 // and dynamically assigns the current element's address to the user's iterator pointer 'it'.
@@ -45,17 +53,24 @@ typedef struct {
          __i < cb_array_size(arr) && ((it) = &(arr)[__i], 1); \
          ++__i)
 
-#define cb_array_append(arr, value) do { \
-    (arr) = cb__array_grow((arr), sizeof(*(arr))); \
-    (arr)[CB__ARRAY_HEADER(arr)->size++] = (value); \
+#define cb_array_push_back(arr, val) do { \
+    void *__tmp = cb__array_grow_back((arr), sizeof(*(arr))); \
+    if (__tmp) { \
+        (arr) = __tmp; \
+        (arr)[CB__ARRAY_HEADER(arr)->size++] = (val); \
+    } \
 } while (0)
 
-#define cb_array_append_many(arr, ...) do { \
+#define cb_array_push_back_many(arr, ...) do { \
     typeof(*(arr)) _temp[] = { __VA_ARGS__ }; \
     size_t _count = sizeof(_temp) / sizeof(_temp[0]); \
     for (size_t _i = 0; _i < _count; ++_i) { \
-        cb_array_append((arr), _temp[_i]); \
+        cb_array_push_back((arr), _temp[_i]); \
     } \
+} while (0)
+
+#define cb_array_pop_back(arr) do { \
+    (arr) = cb__array_shrink_back((arr)); \
 } while (0)
 
 #define cb_array_free(arr) do { \
@@ -82,7 +97,7 @@ struct CB_ListHeader {
     size_t size;
 };
 
-#define CB__LIST_HEADER(lst) ((CB_ListHeader *)(lst))
+#define CB__LIST_HEADER(lst) ((lst) ? (CB_ListHeader *)(lst) : NULL)
 
 #define cb_list_size(lst) ((lst) ? CB__LIST_HEADER(lst)->size : 0)
 
@@ -198,6 +213,67 @@ struct CB_DListHeader {
     } \
 } while (0)
 
+//------------------------------------------------------------------------------------
+// Stack
+//------------------------------------------------------------------------------------
+
+#define cb_stack_size(stk) cb_array_size((stk))
+
+#define cb_stack_top(stk) cb_array_back((stk))
+
+#define cb_stack_foreach(stk, it) cb_array_foreach((stk), (it))
+
+#define cb_stack_push(stk, val) cb_array_push_back((stk), (val))
+
+#define cb_stack_push_many(stk, ...) cb_array_push_back_many((stk), __VA_ARGS__)
+
+#define cb_stack_pop(stk) cb_array_pop_back((stk))
+
+//------------------------------------------------------------------------------------
+// Queue 
+//------------------------------------------------------------------------------------
+
+#define cb_queue_size(q) cb_list_size((q))
+
+#define cb_queue_front(q) cb_list_front((q))
+
+#define cb_queue_back(q) cb_list_back((q))
+
+#define cb_queue_foreach(q, it) cb_list_foreach((q), (it))
+
+#define cb_queue_push(q, val) cb_list_push_back((q), (val))
+
+#define cb_queue_pop(q) cb_list_pop_front((q))
+
+//------------------------------------------------------------------------------------
+// Deque 
+//------------------------------------------------------------------------------------
+
+#define cb_deque_size(dq) cb_list_size((dq))
+
+#define cb_deque_front(dq) cb_list_front((dq))
+
+#define cb_deque_back(dq) cb_list_back((dq))
+
+#define cb_deque_foreach(dq, it) cb_list_foreach((dq), (it))
+
+#define cb_queue_push_front(q, val) cb_list_push_front((q), (val))
+
+#define cb_queue_push_back(q, val) cb_list_push_back((q), (val))
+
+#define cb_queue_pop_front(q) cb_list_pop_front((q))
+
+#define cb_queue_pop_back(q) cb_list_pop_back((q))
+
+
+// TODO: Implement an allocator
+// TODO: Implement a circular array
+// TODO: Improve the queue implementation using the circular array
+// TODO: Implement a priority queue
+// TODO: Implement a hash map (using Sip Hash: https://en.wikipedia.org/wiki/SipHash) 
+// TODO: Implement an AA Tree
+// TODO: Implement a B+ Tree
+
 
 
 //====================================================================================
@@ -205,7 +281,8 @@ struct CB_DListHeader {
 //====================================================================================
 // These are not meant to be called directly by the user.
 
-void *cb__array_grow(void *array, size_t elem_size);
+void *cb__array_grow_back(void *array, size_t elem_size);
+void *cb__array_shrink_back(void *array);
 void *cb__list_grow_back(void *list, const void *data_ptr, const size_t elem_size);
 void *cb__list_grow_front(void *list, const void *data_ptr, const size_t elem_size);
 void *cb__list_shrink_front(void *list);
@@ -240,25 +317,36 @@ CB_String cb__str_s(const char *s) {
 // Array Implementation
 //------------------------------------------------------------------------------------
 
-void *cb__array_grow(void *array, size_t elem_size) {
+void *cb__array_grow_back(void *array, size_t elem_size) {
     if (array == NULL) {
         size_t initial_cap = 128;
-        CB_ArrayHeader *header = calloc(1, sizeof(CB_ArrayHeader) + initial_cap * elem_size);
-        if (header == NULL) return NULL;
-        header->size = 0;
-        header->capacity = initial_cap;
-        return (void *)(header + 1); // Return pointer to the data section
+        CB_ArrayHeader *__header = calloc(1, sizeof(CB_ArrayHeader) + initial_cap * elem_size);
+        if (__header == NULL) return NULL;
+        __header->size = 0;
+        __header->capacity = initial_cap;
+        return (void *)(__header + 1); // Return pointer to the data section
     }
 
-    CB_ArrayHeader *header = CB__ARRAY_HEADER(array);
-    if (header->size >= header->capacity) {
-        size_t new_cap = header->capacity << 1;
-        CB_ArrayHeader *temp = realloc(header, sizeof(CB_ArrayHeader) + new_cap * elem_size);
-        if (temp == NULL) return NULL;
-        header = temp;
-        header->capacity = new_cap;
+    CB_ArrayHeader *__header = CB__ARRAY_HEADER(array);
+    if (__header->size >= __header->capacity) {
+        size_t __new_cap = __header->capacity << 1;
+        CB_ArrayHeader *__tmp = realloc(__header, sizeof(CB_ArrayHeader) + __new_cap * elem_size);
+        if (__tmp == NULL) return NULL;
+        __header = __tmp;
+        __header->capacity = __new_cap;
     }
-    return (void *)(header + 1);
+    return (void *)(__header + 1);
+}
+
+void *cb__array_shrink_back(void *array) {
+    if (array == NULL) return NULL;
+
+    CB_ArrayHeader *__header = CB__ARRAY_HEADER(array);
+    if (__header->size == 0) return (void *)(__header + 1);
+
+    __header->size--;
+
+    return (void *)(__header + 1);
 }
 
 //------------------------------------------------------------------------------------
@@ -439,7 +527,7 @@ void *cb__dlist_shrink_front(void *dlist) {
 
     CB_DListNode *__old = __header->head;
     __header->head = __old->next;
-    
+
     if (__header->head != NULL) {
         __header->head->prev = NULL;
     } else {
