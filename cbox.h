@@ -4,10 +4,22 @@
 #define CBOX_H_
 
 #include <stddef.h>
+#include <stdint.h>
 
 //====================================================================================
 // CBOX PUBLIC API
 //====================================================================================
+
+//------------------------------------------------------------------------------------
+// Allocator 
+//------------------------------------------------------------------------------------
+
+void *cb_arena_alloc(size_t req_size);
+void cb_arena_clear(void);
+void cb_arena_mark(void);
+void cb_arena_release(void);
+void cb_arena_destroy(void);
+void cb_smemset(void *const ptr, const size_t len);
 
 //------------------------------------------------------------------------------------
 // String
@@ -265,8 +277,9 @@ struct CB_DListHeader {
 
 #define cb_queue_pop_back(q) cb_list_pop_back((q))
 
-
-// TODO: Implement an allocator
+// TODO: make crossplatform the allocator
+// TODO: use the allocator for internal data structure allocations
+// TODO: implement secure mode on the allocator
 // TODO: Implement a circular array
 // TODO: Improve the queue implementation using the circular array
 // TODO: Implement a priority queue
@@ -301,6 +314,248 @@ void *cb__dlist_shrink_back(void *dlist);
 
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <sys/types.h>
+#include <unistd.h>
+#include <sys/mman.h>
+
+//------------------------------------------------------------------------------------
+// Allocator Implementation
+//------------------------------------------------------------------------------------
+
+#define CB__MB(n) (1024 * 1024 * (n))
+#define CB__ALIGN_UP(x, align) (((x) + ((align) - 1)) & ~((align) - 1))
+#define CB__PAGE_SIZE sysconf(_SC_PAGE_SIZE)
+
+typedef struct CB_Chunk CB_Chunk;
+typedef struct CB_Arena CB_Arena;
+typedef struct CB_FreeNode CB_FreeNode;
+typedef struct CB_ArenaSnapshot CB_ArenaSnapshot;
+
+struct CB_Chunk {
+    uintptr_t base;
+    CB_Chunk *next;
+    size_t size;
+};
+
+#define CB__CHUNK_SIZE CB__ALIGN_UP(sizeof(CB_Chunk), 16)
+
+struct CB_Arena {
+    CB_Chunk *first;
+    CB_Chunk *current;
+
+    size_t offset;
+    size_t free;
+
+    CB_ArenaSnapshot *snapshot_stack;
+    
+    _Atomic(CB_FreeNode *) free_list;
+};
+
+struct CB_ArenaSnapshot {
+    CB_Chunk *chunk;
+    size_t offset;
+    CB_ArenaSnapshot *prev;
+};
+
+_Thread_local static CB_Chunk *cb__cached_mem = NULL;
+_Thread_local CB_Arena cb__arena;
+
+void *cb_arena_alloc(size_t req_size) {
+    if (req_size == 0) return NULL;
+    
+    size_t total_req = req_size + CB__CHUNK_SIZE;
+    size_t total_size = CB__ALIGN_UP(total_req, CB__MB(2));
+
+    size_t alloc_size = CB__ALIGN_UP(req_size, 16);
+
+    if (cb__arena.current == NULL) {
+        // TODO: guarantee 2MB boundary
+        CB_Chunk *chunk = (CB_Chunk *)mmap(NULL, total_size, PROT_WRITE | PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+        if (chunk == MAP_FAILED) return NULL;
+        // build the chunk
+        chunk->base = (uintptr_t)chunk;
+        chunk->size = total_size;
+        chunk->next = NULL;
+
+        // build the arena
+        cb__arena.first = chunk;
+        cb__arena.current = chunk;
+        cb__arena.offset = 0;
+        cb__arena.free = total_size - CB__CHUNK_SIZE;
+        cb__arena.free_list = NULL;
+    }
+
+    // not enough memory, ask for another chunk of memory
+    if (cb__arena.free < alloc_size) {
+        CB_Chunk *new_chunk = NULL;
+        // search a suitable chunk on the cb__cached_mem
+        CB_Chunk *prev = NULL;
+        CB_Chunk *curr = cb__cached_mem;
+
+        while (curr) {
+            if (curr->size >= (alloc_size + CB__CHUNK_SIZE)) break;
+
+            prev = curr;
+            curr = curr->next;
+        }
+
+        if (curr != NULL) {
+            // it found a suitable chunk
+            if (prev == NULL) {
+                cb__cached_mem = curr->next;
+            } else {
+                prev->next = curr->next;
+            }
+
+            new_chunk = curr;
+            new_chunk->next = NULL;
+
+            curr = NULL;
+            prev = NULL;
+        } else {
+            void *region = mmap(NULL, total_size, PROT_WRITE | PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+            if (region == MAP_FAILED) return NULL;
+    
+            new_chunk = (CB_Chunk *)region;
+            new_chunk->base = (uintptr_t)new_chunk;
+            new_chunk->size = total_size;
+            new_chunk->next = NULL;
+        } 
+        
+        // link the old chunk to the new chunk
+        cb__arena.current->next = new_chunk;
+
+        // make the chunk the current one
+        cb__arena.current = new_chunk;
+        cb__arena.offset = 0;
+        cb__arena.free = new_chunk->size - CB__CHUNK_SIZE;
+
+        new_chunk = NULL;
+    }
+
+    size_t curr_offset = cb__arena.offset;
+    cb__arena.offset += alloc_size;
+    cb__arena.free -= alloc_size;
+
+    return (void *)((char *)cb__arena.current->base + CB__CHUNK_SIZE + curr_offset);
+}
+
+void cb_arena_clear(void) {
+    if (cb__arena.current == NULL) return;
+
+    cb__arena.current = cb__arena.first;
+    cb__arena.offset = 0;
+    cb__arena.free = cb__arena.current->size - CB__CHUNK_SIZE;
+
+    cb__arena.snapshot_stack = NULL;
+
+    if (cb__arena.current->next != NULL) {
+        // push it into the cb__cached_mem
+        if (cb__cached_mem == NULL) {
+            cb__cached_mem = cb__arena.current->next;
+        } else {
+            CB_Chunk *curr = cb__cached_mem;
+            while (curr->next) {
+                curr = curr->next;
+            }
+            curr->next = cb__arena.current->next;
+            curr = NULL;
+        }
+        cb__arena.current->next = NULL;
+    }
+}
+
+void cb_arena_mark(void) {
+    if (cb__arena.current == NULL) return;
+
+    CB_Chunk *snapshot_chunk = cb__arena.current;
+    size_t snapshot_offset = cb__arena.offset;
+
+    CB_ArenaSnapshot *snapshot = (CB_ArenaSnapshot *)cb_arena_alloc(sizeof(CB_ArenaSnapshot));
+    if (snapshot == NULL) return;
+
+    snapshot->chunk = snapshot_chunk;
+    snapshot->offset = snapshot_offset;
+    snapshot->prev = cb__arena.snapshot_stack;
+
+    // push it to the top of the snapshot stack on the arena struct
+    cb__arena.snapshot_stack = snapshot;
+}
+
+void cb_arena_release(void) {
+    if (cb__arena.current == NULL || cb__arena.snapshot_stack == NULL) return;
+    
+    // pop the snapshot from the stack
+    CB_ArenaSnapshot *snapshot = cb__arena.snapshot_stack;
+
+    CB_Chunk *snapshot_chunk = snapshot->chunk;
+    size_t snapshot_offset = snapshot->offset;
+
+    // pop the stack ptr one level
+    cb__arena.snapshot_stack = snapshot->prev;
+
+    // rewind arena
+    cb__arena.current = snapshot_chunk;
+    cb__arena.offset = snapshot_offset;
+    cb__arena.free = cb__arena.current->size - CB__CHUNK_SIZE - cb__arena.offset;
+
+    // move the extra chunk to the cb__cached_mem
+    if (cb__arena.current->next != NULL) {
+        // push it into the cb__cached_mem
+        if (cb__cached_mem == NULL) {
+            cb__cached_mem = cb__arena.current->next;
+        } else {
+            CB_Chunk *curr = cb__cached_mem;
+            while (curr->next) {
+                curr = curr->next;
+            }
+            curr->next = cb__arena.current->next;
+            curr = NULL;
+        }
+        cb__arena.current->next = NULL;
+    }
+}
+
+void cb_arena_destroy(void) {
+    if (cb__arena.current == NULL) return;
+
+    // Cache the next pointer before unmapping
+    CB_Chunk *curr = cb__arena.first;
+    while (curr) {
+        CB_Chunk *next = curr->next;
+        munmap((void *)curr->base, curr->size);
+        curr = next;
+    }
+
+    // Do the same for the cached list
+    curr = cb__cached_mem;
+    while (curr) {
+        CB_Chunk *next = curr->next;
+        munmap((void *)curr->base, curr->size);
+        curr = next;
+    }
+
+    // Completely reset all arena state
+    cb__arena.first = NULL;
+    cb__arena.current = NULL;
+    cb__arena.offset = 0;
+    cb__arena.free = 0;
+    cb__arena.snapshot_stack = NULL;
+
+    cb__cached_mem = NULL;
+}
+
+void cb_smemset(void *const ptr, const size_t len) {
+    #ifdef __STDC_LIB_EXT1__
+        memset_s(ptr, len, 0, len);
+    #else
+        volatile uint8_t *volatile ptr_ = (volatile uint8_t *volatile) ptr;
+        for (size_t i = (size_t) 0U; i < len; ++i) {
+            ptr_[i] = 0U;
+        }
+    #endif
+}
 
 //------------------------------------------------------------------------------------
 // String Implementation
