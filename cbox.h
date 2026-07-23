@@ -382,11 +382,16 @@ void *cb_arena_alloc(size_t req_size) {
         void *region = VirtualAlloc(NULL, total_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (region == NULL) return NULL;
 #endif
+
         // build the chunk
         CB_Chunk *chunk = (CB_Chunk *)region;
         chunk->base = (uintptr_t)chunk;
         chunk->size = total_size;
         chunk->next = NULL;
+        
+#ifdef CBOX_SECURE_ZEROED_MEMORY
+        cb_smemset((void *)((char *)chunk->base + CB__CHUNK_SIZE), chunk->size - CB__CHUNK_SIZE);
+#endif
 
         // build the arena
         cb__arena.first = chunk;
@@ -431,12 +436,16 @@ void *cb_arena_alloc(size_t req_size) {
             void *region = VirtualAlloc(NULL, total_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             if (region == NULL) return NULL;
 #endif
-    
-            new_chunk = (CB_Chunk *)region;
+
+            new_chunk = (CB_Chunk *)region;     
             new_chunk->base = (uintptr_t)new_chunk;
             new_chunk->size = total_size;
             new_chunk->next = NULL;
         } 
+        
+#ifdef CBOX_SECURE_ZEROED_MEMORY
+        cb_smemset((void *)((char *)new_chunk->base + CB__CHUNK_SIZE), new_chunk->size - CB__CHUNK_SIZE);
+#endif
         
         // link the old chunk to the new chunk
         cb__arena.current->next = new_chunk;
@@ -510,13 +519,30 @@ void cb_arena_release(void) {
     // pop the stack ptr one level
     cb__arena.snapshot_stack = snapshot->prev;
 
+    size_t old_offset = cb__arena.offset;
+
     // rewind arena
     cb__arena.current = snapshot_chunk;
     cb__arena.offset = snapshot_offset;
     cb__arena.free = cb__arena.current->size - CB__CHUNK_SIZE - cb__arena.offset;
 
+#ifdef CBOX_SECURE_ZEROED_MEMORY
+    if (old_offset > snapshot_offset) {
+        cb_smemset((void *)((char *)cb__arena.current->base + CB__CHUNK_SIZE + cb__arena.offset), 
+            old_offset - snapshot_offset);
+    }
+#endif
+
     // move the extra chunk to the cb__cached_mem
     if (cb__arena.current->next != NULL) {
+#ifdef CBOX_SECURE_ZEROED_MEMORY
+        CB_Chunk *to_zero = cb__arena.current->next;
+        while (to_zero) {
+            cb_smemset((void *)((char *)to_zero->base + CB__CHUNK_SIZE), to_zero->size - CB__CHUNK_SIZE);
+            to_zero = to_zero->next;
+        }
+#endif
+        
         // push it into the cb__cached_mem
         if (cb__cached_mem == NULL) {
             cb__cached_mem = cb__arena.current->next;
@@ -539,11 +565,17 @@ void cb_arena_destroy(void) {
     CB_Chunk *curr = cb__arena.first;
     while (curr) {
         CB_Chunk *next = curr->next;
+
+#ifdef CBOX_SECURE_ZEROED_MEMORY
+        cb_smemset((void *)curr->base, curr->size);
+#endif
+        
 #ifdef __linux__
         munmap((void *)curr->base, curr->size);
 #elif _WIN32
         VirtualFree((void *)curr->base, curr->size, MEM_RELEASE);
 #endif
+
         curr = next;
     }
 
@@ -551,6 +583,11 @@ void cb_arena_destroy(void) {
     curr = cb__cached_mem;
     while (curr) {
         CB_Chunk *next = curr->next;
+
+#ifdef CBOX_SECURE_ZEROED_MEMORY
+        cb_smemset((void *)curr->base, curr->size);
+#endif
+        
 #ifdef __linux__
         munmap((void *)curr->base, curr->size);
 #elif _WIN32
