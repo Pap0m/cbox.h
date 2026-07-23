@@ -317,7 +317,12 @@ void *cb__dlist_shrink_back(void *dlist);
 #include <stdio.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#ifdef __linux__
 #include <sys/mman.h>
+#elif _WIN32
+#include <windows.h>
+#endif
 
 //------------------------------------------------------------------------------------
 // Allocator Implementation
@@ -325,7 +330,6 @@ void *cb__dlist_shrink_back(void *dlist);
 
 #define CB__MB(n) (1024 * 1024 * (n))
 #define CB__ALIGN_UP(x, align) (((x) + ((align) - 1)) & ~((align) - 1))
-#define CB__PAGE_SIZE sysconf(_SC_PAGE_SIZE)
 
 typedef struct CB_Chunk CB_Chunk;
 typedef struct CB_Arena CB_Arena;
@@ -371,9 +375,15 @@ void *cb_arena_alloc(size_t req_size) {
 
     if (cb__arena.current == NULL) {
         // TODO: guarantee 2MB boundary
-        CB_Chunk *chunk = (CB_Chunk *)mmap(NULL, total_size, PROT_WRITE | PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-        if (chunk == MAP_FAILED) return NULL;
+#ifdef __linux__
+        void *region = mmap(NULL, total_size, PROT_WRITE | PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+        if (region == MAP_FAILED) return NULL;
+#elif _WIN32
+        void *region = VirtualAlloc(NULL, total_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (region == NULL) return NULL;
+#endif
         // build the chunk
+        CB_Chunk *chunk = (CB_Chunk *)region;
         chunk->base = (uintptr_t)chunk;
         chunk->size = total_size;
         chunk->next = NULL;
@@ -414,8 +424,13 @@ void *cb_arena_alloc(size_t req_size) {
             curr = NULL;
             prev = NULL;
         } else {
+#ifdef __linux__
             void *region = mmap(NULL, total_size, PROT_WRITE | PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
             if (region == MAP_FAILED) return NULL;
+#elif _WIN32
+            void *region = VirtualAlloc(NULL, total_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (region == NULL) return NULL;
+#endif
     
             new_chunk = (CB_Chunk *)region;
             new_chunk->base = (uintptr_t)new_chunk;
@@ -524,7 +539,11 @@ void cb_arena_destroy(void) {
     CB_Chunk *curr = cb__arena.first;
     while (curr) {
         CB_Chunk *next = curr->next;
+#ifdef __linux__
         munmap((void *)curr->base, curr->size);
+#elif _WIN32
+        VirtualFree((void *)curr->base, curr->size, MEM_RELEASE);
+#endif
         curr = next;
     }
 
@@ -532,7 +551,13 @@ void cb_arena_destroy(void) {
     curr = cb__cached_mem;
     while (curr) {
         CB_Chunk *next = curr->next;
+#ifdef __linux__
         munmap((void *)curr->base, curr->size);
+#elif _WIN32
+        VirtualFree((void *)curr->base, curr->size, MEM_RELEASE);
+#else
+        exit(1);
+#endif
         curr = next;
     }
 
