@@ -14,12 +14,34 @@
 // Allocator 
 //------------------------------------------------------------------------------------
 
-void *cb_arena_alloc(size_t req_size);
-void cb_arena_clear(void);
-void cb_arena_mark(void);
-void cb_arena_release(void);
-void cb_arena_destroy(void);
+typedef struct CB_Chunk CB_Chunk;
+typedef struct CB_FreeNode CB_FreeNode;
+typedef struct CB_ArenaSnapshot CB_ArenaSnapshot;
+typedef struct CB_Arena CB_Arena;
+
+struct CB_Arena {
+    CB_Chunk *first;
+    CB_Chunk *current;
+
+    CB_Chunk *cached_mem;
+
+    size_t offset;
+    size_t free;
+
+    CB_ArenaSnapshot *snapshot_stack;
+};
+
+void *cb_arena_alloc(CB_Arena *arena, size_t req_size);
+void cb_arena_clear(CB_Arena *arena);
+void cb_arena_mark(CB_Arena *arena);
+void cb_arena_release(CB_Arena *arena);
+void cb_arena_destroy(CB_Arena *arena);
 void cb_smemset(void *const ptr, const size_t len);
+
+//------------------------------------------------------------------------------------
+// Default Config Macros
+//------------------------------------------------------------------------------------
+
 
 //------------------------------------------------------------------------------------
 // String
@@ -43,10 +65,13 @@ CB_String cb__str_s(const char *s);
 typedef struct {
     size_t size;
     size_t capacity;
+    CB_Arena *arena;
 } CB_ArrayHeader;
 
 // Evaluates to the hidden header by doing pointer math backwards from the user's array pointer
 #define CB__ARRAY_HEADER(arr) ((arr) ? (CB_ArrayHeader *)((char *)(arr) - sizeof(CB_ArrayHeader)) : NULL)
+
+#define cb_array_new(arena_ptr, type) (type *)cb__array_init((arena_ptr), sizeof(type))
 
 #define cb_array_size(arr) ((arr) ? CB__ARRAY_HEADER(arr)->size : 0)
 
@@ -86,7 +111,7 @@ typedef struct {
 } while (0)
 
 #define cb_array_free(arr) do { \
-    if (arr) free(CB__ARRAY_HEADER(arr)); \
+    (arr) = NULL; \
 } while (0)
 
 
@@ -107,9 +132,12 @@ struct CB_ListHeader {
     CB_ListNode *head;
     CB_ListNode *tail;
     size_t size;
+    CB_Arena *arena;
 };
 
 #define CB__LIST_HEADER(lst) ((lst) ? (CB_ListHeader *)(lst) : NULL)
+
+#define cb_list_new(arena_ptr, type) (type *)cb__list_init((arena_ptr))
 
 #define cb_list_size(lst) ((lst) ? CB__LIST_HEADER(lst)->size : 0)
 
@@ -145,17 +173,7 @@ struct CB_ListHeader {
 } while (0)
 
 #define cb_list_free(lst) do { \
-    if (lst) { \
-        CB_ListHeader *__header = CB__LIST_HEADER(lst); \
-        CB_ListNode *__curr = __header->head; \
-        while (__curr) { \
-            CB_ListNode *__next = __curr->next; \
-            free(__curr); \
-            __curr = __next; \
-        } \
-        free(__header); \
-        (lst) = NULL; \
-    } \
+    (lst) = NULL; \
 } while (0)
 
 //------------------------------------------------------------------------------------
@@ -174,9 +192,12 @@ struct CB_DListHeader {
     CB_DListNode *head;
     CB_DListNode *tail;
     size_t size;
+    CB_Arena *arena;
 };
 
 #define CB__DLIST_HEADER(dlst) ((CB_DListHeader *)(dlst))
+
+#define cb_dlist_new(arena_ptr, type) (type *)cb__dlist_init((arena_ptr))
 
 #define cb_dlist_size(dlst) ((dlst) ? CB__DLIST_HEADER(dlst)->size : 0)
 
@@ -212,17 +233,7 @@ struct CB_DListHeader {
     } while (0)
 
 #define cb_dlist_free(dlst) do { \
-    if (dlst) { \
-        CB_DListHeader *__header = CB__DLIST_HEADER(dlst); \
-        CB_DListNode *__curr = __header->head; \
-        while (__curr) { \
-            CB_DListNode *__next = __curr->next; \
-            free(__curr); \
-            __curr = __next; \
-        } \
-        free(__header); \
-        (dlst) = NULL; \
-    } \
+    (dlst) = NULL; \
 } while (0)
 
 //------------------------------------------------------------------------------------
@@ -269,17 +280,14 @@ struct CB_DListHeader {
 
 #define cb_deque_foreach(dq, it) cb_list_foreach((dq), (it))
 
-#define cb_queue_push_front(q, val) cb_list_push_front((q), (val))
+#define cb_deque_push_front(q, val) cb_list_push_front((q), (val))
 
-#define cb_queue_push_back(q, val) cb_list_push_back((q), (val))
+#define cb_deque_push_back(q, val) cb_list_push_back((q), (val))
 
-#define cb_queue_pop_front(q) cb_list_pop_front((q))
+#define cb_deque_pop_front(q) cb_list_pop_front((q))
 
-#define cb_queue_pop_back(q) cb_list_pop_back((q))
+#define cb_deque_pop_back(q) cb_list_pop_back((q))
 
-// TODO: make crossplatform the allocator
-// TODO: use the allocator for internal data structure allocations
-// TODO: implement secure mode on the allocator
 // TODO: Implement a circular array
 // TODO: Improve the queue implementation using the circular array
 // TODO: Implement a priority queue
@@ -294,12 +302,15 @@ struct CB_DListHeader {
 //====================================================================================
 // These are not meant to be called directly by the user.
 
+void *cb__array_init(CB_Arena *arena, size_t elem_size);
 void *cb__array_grow_back(void *array, size_t elem_size);
 void *cb__array_shrink_back(void *array);
+void *cb__list_init(CB_Arena *arena);
 void *cb__list_grow_back(void *list, const void *data_ptr, const size_t elem_size);
 void *cb__list_grow_front(void *list, const void *data_ptr, const size_t elem_size);
 void *cb__list_shrink_front(void *list);
 void *cb__list_shrink_back(void *list);
+void *cb__dlist_init(CB_Arena *arena);
 void *cb__dlist_grow_back(void *dlist, const void *data_ptr, const size_t elem_size);
 void *cb__dlist_grow_front(void *dlist, const void *data_ptr, const size_t elem_size);
 void *cb__dlist_shrink_front(void *dlist);
@@ -331,11 +342,6 @@ void *cb__dlist_shrink_back(void *dlist);
 #define CB__MB(n) (1024 * 1024 * (n))
 #define CB__ALIGN_UP(x, align) (((x) + ((align) - 1)) & ~((align) - 1))
 
-typedef struct CB_Chunk CB_Chunk;
-typedef struct CB_Arena CB_Arena;
-typedef struct CB_FreeNode CB_FreeNode;
-typedef struct CB_ArenaSnapshot CB_ArenaSnapshot;
-
 struct CB_Chunk {
     uintptr_t base;
     CB_Chunk *next;
@@ -344,28 +350,14 @@ struct CB_Chunk {
 
 #define CB__CHUNK_SIZE CB__ALIGN_UP(sizeof(CB_Chunk), 16)
 
-struct CB_Arena {
-    CB_Chunk *first;
-    CB_Chunk *current;
-
-    size_t offset;
-    size_t free;
-
-    CB_ArenaSnapshot *snapshot_stack;
-    
-    _Atomic(CB_FreeNode *) free_list;
-};
-
 struct CB_ArenaSnapshot {
     CB_Chunk *chunk;
     size_t offset;
     CB_ArenaSnapshot *prev;
 };
 
-_Thread_local static CB_Chunk *cb__cached_mem = NULL;
-_Thread_local CB_Arena cb__arena;
-
-void *cb_arena_alloc(size_t req_size) {
+void *cb_arena_alloc(CB_Arena *arena, size_t req_size) {
+    if (arena == NULL) return NULL;
     if (req_size == 0) return NULL;
     
     size_t total_req = req_size + CB__CHUNK_SIZE;
@@ -373,7 +365,7 @@ void *cb_arena_alloc(size_t req_size) {
 
     size_t alloc_size = CB__ALIGN_UP(req_size, 16);
 
-    if (cb__arena.current == NULL) {
+    if (arena->current == NULL) {
         // TODO: guarantee 2MB boundary
 #ifdef __linux__
         void *region = mmap(NULL, total_size, PROT_WRITE | PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
@@ -394,19 +386,19 @@ void *cb_arena_alloc(size_t req_size) {
 #endif
 
         // build the arena
-        cb__arena.first = chunk;
-        cb__arena.current = chunk;
-        cb__arena.offset = 0;
-        cb__arena.free = total_size - CB__CHUNK_SIZE;
-        cb__arena.free_list = NULL;
+        arena->first = chunk;
+        arena->current = chunk;
+        arena->offset = 0;
+        arena->free = total_size - CB__CHUNK_SIZE;
+        // arena->free_list = NULL;
     }
 
     // not enough memory, ask for another chunk of memory
-    if (cb__arena.free < alloc_size) {
+    if (arena->free < alloc_size) {
         CB_Chunk *new_chunk = NULL;
-        // search a suitable chunk on the cb__cached_mem
+        // search a suitable chunk on the cached_mem
         CB_Chunk *prev = NULL;
-        CB_Chunk *curr = cb__cached_mem;
+        CB_Chunk *curr = arena->cached_mem;
 
         while (curr) {
             if (curr->size >= (alloc_size + CB__CHUNK_SIZE)) break;
@@ -418,7 +410,7 @@ void *cb_arena_alloc(size_t req_size) {
         if (curr != NULL) {
             // it found a suitable chunk
             if (prev == NULL) {
-                cb__cached_mem = curr->next;
+                arena->cached_mem = curr->next;
             } else {
                 prev->next = curr->next;
             }
@@ -448,121 +440,124 @@ void *cb_arena_alloc(size_t req_size) {
 #endif
         
         // link the old chunk to the new chunk
-        cb__arena.current->next = new_chunk;
+        arena->current->next = new_chunk;
 
         // make the chunk the current one
-        cb__arena.current = new_chunk;
-        cb__arena.offset = 0;
-        cb__arena.free = new_chunk->size - CB__CHUNK_SIZE;
+        arena->current = new_chunk;
+        arena->offset = 0;
+        arena->free = new_chunk->size - CB__CHUNK_SIZE;
 
         new_chunk = NULL;
     }
 
-    size_t curr_offset = cb__arena.offset;
-    cb__arena.offset += alloc_size;
-    cb__arena.free -= alloc_size;
+    size_t curr_offset = arena->offset;
+    arena->offset += alloc_size;
+    arena->free -= alloc_size;
 
-    return (void *)((char *)cb__arena.current->base + CB__CHUNK_SIZE + curr_offset);
+    return (void *)((char *)arena->current->base + CB__CHUNK_SIZE + curr_offset);
 }
 
-void cb_arena_clear(void) {
-    if (cb__arena.current == NULL) return;
+void cb_arena_clear(CB_Arena *arena) {
+    if (arena == NULL) return;
+    if (arena->current == NULL) return;
 
-    cb__arena.current = cb__arena.first;
-    cb__arena.offset = 0;
-    cb__arena.free = cb__arena.current->size - CB__CHUNK_SIZE;
+    arena->current = arena->first;
+    arena->offset = 0;
+    arena->free = arena->current->size - CB__CHUNK_SIZE;
 
-    cb__arena.snapshot_stack = NULL;
+    arena->snapshot_stack = NULL;
 
-    if (cb__arena.current->next != NULL) {
-        // push it into the cb__cached_mem
-        if (cb__cached_mem == NULL) {
-            cb__cached_mem = cb__arena.current->next;
+    if (arena->current->next != NULL) {
+        // push it into the arena->cached_mem
+        if (arena->cached_mem == NULL) {
+            arena->cached_mem = arena->current->next;
         } else {
-            CB_Chunk *curr = cb__cached_mem;
+            CB_Chunk *curr = arena->cached_mem;
             while (curr->next) {
                 curr = curr->next;
             }
-            curr->next = cb__arena.current->next;
+            curr->next = arena->current->next;
             curr = NULL;
         }
-        cb__arena.current->next = NULL;
+        arena->current->next = NULL;
     }
 }
 
-void cb_arena_mark(void) {
-    if (cb__arena.current == NULL) return;
+void cb_arena_mark(CB_Arena *arena) {
+    if (arena == NULL) return;
+    if (arena->current == NULL) return;
 
-    CB_Chunk *snapshot_chunk = cb__arena.current;
-    size_t snapshot_offset = cb__arena.offset;
+    CB_Chunk *snapshot_chunk = arena->current;
+    size_t snapshot_offset = arena->offset;
 
-    CB_ArenaSnapshot *snapshot = (CB_ArenaSnapshot *)cb_arena_alloc(sizeof(CB_ArenaSnapshot));
+    CB_ArenaSnapshot *snapshot = (CB_ArenaSnapshot *)cb_arena_alloc(arena, sizeof(CB_ArenaSnapshot));
     if (snapshot == NULL) return;
 
     snapshot->chunk = snapshot_chunk;
     snapshot->offset = snapshot_offset;
-    snapshot->prev = cb__arena.snapshot_stack;
+    snapshot->prev = arena->snapshot_stack;
 
     // push it to the top of the snapshot stack on the arena struct
-    cb__arena.snapshot_stack = snapshot;
+    arena->snapshot_stack = snapshot;
 }
 
-void cb_arena_release(void) {
-    if (cb__arena.current == NULL || cb__arena.snapshot_stack == NULL) return;
+void cb_arena_release(CB_Arena *arena) {
+    if (arena == NULL) return;
+    if (arena->current == NULL || arena->snapshot_stack == NULL) return;
     
     // pop the snapshot from the stack
-    CB_ArenaSnapshot *snapshot = cb__arena.snapshot_stack;
+    CB_ArenaSnapshot *snapshot = arena->snapshot_stack;
 
     CB_Chunk *snapshot_chunk = snapshot->chunk;
     size_t snapshot_offset = snapshot->offset;
 
     // pop the stack ptr one level
-    cb__arena.snapshot_stack = snapshot->prev;
+    arena->snapshot_stack = snapshot->prev;
 
-    size_t old_offset = cb__arena.offset;
+    size_t old_offset = arena->offset;
 
     // rewind arena
-    cb__arena.current = snapshot_chunk;
-    cb__arena.offset = snapshot_offset;
-    cb__arena.free = cb__arena.current->size - CB__CHUNK_SIZE - cb__arena.offset;
+    arena->current = snapshot_chunk;
+    arena->offset = snapshot_offset;
+    arena->free = arena->current->size - CB__CHUNK_SIZE - arena->offset;
 
 #ifdef CBOX_SECURE_ZEROED_MEMORY
     if (old_offset > snapshot_offset) {
-        cb_smemset((void *)((char *)cb__arena.current->base + CB__CHUNK_SIZE + cb__arena.offset), 
+        cb_smemset((void *)((char *)arena->current->base + CB__CHUNK_SIZE + arena->offset), 
             old_offset - snapshot_offset);
     }
 #endif
 
-    // move the extra chunk to the cb__cached_mem
-    if (cb__arena.current->next != NULL) {
+    // move the extra chunk to the arena->cached_mem
+    if (arena->current->next != NULL) {
 #ifdef CBOX_SECURE_ZEROED_MEMORY
-        CB_Chunk *to_zero = cb__arena.current->next;
+        CB_Chunk *to_zero = arena->current->next;
         while (to_zero) {
             cb_smemset((void *)((char *)to_zero->base + CB__CHUNK_SIZE), to_zero->size - CB__CHUNK_SIZE);
             to_zero = to_zero->next;
         }
 #endif
         
-        // push it into the cb__cached_mem
-        if (cb__cached_mem == NULL) {
-            cb__cached_mem = cb__arena.current->next;
+        // push it into the arena->cached_mem
+        if (arena->cached_mem == NULL) {
+            arena->cached_mem = arena->current->next;
         } else {
-            CB_Chunk *curr = cb__cached_mem;
+            CB_Chunk *curr = arena->cached_mem;
             while (curr->next) {
                 curr = curr->next;
             }
-            curr->next = cb__arena.current->next;
+            curr->next = arena->current->next;
             curr = NULL;
         }
-        cb__arena.current->next = NULL;
+        arena->current->next = NULL;
     }
 }
 
-void cb_arena_destroy(void) {
-    if (cb__arena.current == NULL) return;
+void cb_arena_destroy(CB_Arena *arena) {
+    if (arena == NULL || arena->current == NULL) return;
 
     // Cache the next pointer before unmapping
-    CB_Chunk *curr = cb__arena.first;
+    CB_Chunk *curr = arena->first;
     while (curr) {
         CB_Chunk *next = curr->next;
 
@@ -580,7 +575,7 @@ void cb_arena_destroy(void) {
     }
 
     // Do the same for the cached list
-    curr = cb__cached_mem;
+    curr = arena->cached_mem;
     while (curr) {
         CB_Chunk *next = curr->next;
 
@@ -599,13 +594,13 @@ void cb_arena_destroy(void) {
     }
 
     // Completely reset all arena state
-    cb__arena.first = NULL;
-    cb__arena.current = NULL;
-    cb__arena.offset = 0;
-    cb__arena.free = 0;
-    cb__arena.snapshot_stack = NULL;
+    arena->first = NULL;
+    arena->current = NULL;
+    arena->offset = 0;
+    arena->free = 0;
+    arena->snapshot_stack = NULL;
 
-    cb__cached_mem = NULL;
+    arena->cached_mem = NULL;
 }
 
 void cb_smemset(void *const ptr, const size_t len) {
@@ -634,21 +629,29 @@ CB_String cb__str_s(const char *s) {
 // Array Implementation
 //------------------------------------------------------------------------------------
 
-void *cb__array_grow_back(void *array, size_t elem_size) {
-    if (array == NULL) {
-        size_t initial_cap = 128;
-        CB_ArrayHeader *__header = calloc(1, sizeof(CB_ArrayHeader) + initial_cap * elem_size);
-        if (__header == NULL) return NULL;
-        __header->size = 0;
-        __header->capacity = initial_cap;
-        return (void *)(__header + 1); // Return pointer to the data section
-    }
+void *cb__array_init(CB_Arena *arena, size_t elem_size) {
+    size_t initial_cap = 128;
+    CB_ArrayHeader *__header = cb_arena_alloc(arena, sizeof(CB_ArrayHeader) + initial_cap * elem_size);
+    if (__header == NULL) return NULL;
+    __header->size = 0;
+    __header->capacity = initial_cap;
+    __header->arena = arena;
+    return (void *)(__header + 1);
+}
 
+void *cb__array_grow_back(void *array, size_t elem_size) {
     CB_ArrayHeader *__header = CB__ARRAY_HEADER(array);
+    if (__header == NULL) return (void *)(__header + 1);
+    
     if (__header->size >= __header->capacity) {
         size_t __new_cap = __header->capacity << 1;
-        CB_ArrayHeader *__tmp = realloc(__header, sizeof(CB_ArrayHeader) + __new_cap * elem_size);
+        size_t old_size = sizeof(CB_ArrayHeader) + __header->capacity * elem_size;
+        size_t new_size = sizeof(CB_ArrayHeader) + __new_cap * elem_size;
+        
+        CB_ArrayHeader *__tmp = cb_arena_alloc(__header->arena, new_size);
         if (__tmp == NULL) return NULL;
+        memcpy(__tmp, __header, old_size);
+        
         __header = __tmp;
         __header->capacity = __new_cap;
     }
@@ -656,10 +659,8 @@ void *cb__array_grow_back(void *array, size_t elem_size) {
 }
 
 void *cb__array_shrink_back(void *array) {
-    if (array == NULL) return NULL;
-
     CB_ArrayHeader *__header = CB__ARRAY_HEADER(array);
-    if (__header->size == 0) return (void *)(__header + 1);
+    if (__header == NULL || __header->size == 0) return (void *)(__header + 1);
 
     __header->size--;
 
@@ -670,18 +671,22 @@ void *cb__array_shrink_back(void *array) {
 // Linked List Implementation
 //------------------------------------------------------------------------------------
 
+void *cb__list_init(CB_Arena *arena) {
+    CB_ListHeader *__header = cb_arena_alloc(arena, sizeof(CB_ListHeader));
+    if (__header == NULL) return NULL;
+    __header->head = NULL;
+    __header->tail = NULL;
+    __header->size = 0;
+    __header->arena = arena;
+    return __header;
+}
+
 void *cb__list_grow_front(void *list, const void *data_ptr, const size_t elem_size) {
     CB_ListHeader *__header = (CB_ListHeader *)list;
-    if (__header == NULL) {
-        __header = calloc(1, sizeof(CB_ListHeader));
-        if (__header == NULL) return NULL;
-        __header->head = NULL;
-        __header->tail = NULL;
-        __header->size = 0;
-    }
+    if (__header == NULL) return __header;
 
     // Allocate node + space for the user's data payload
-    CB_ListNode *__new = calloc(1, sizeof(CB_ListNode) + elem_size);
+    CB_ListNode *__new = cb_arena_alloc(__header->arena, sizeof(CB_ListNode) + elem_size);
     if (__new == NULL) return __header;
     __new->next = NULL;
     void *__data_ptr = (__new + 1);
@@ -701,15 +706,9 @@ void *cb__list_grow_front(void *list, const void *data_ptr, const size_t elem_si
 
 void *cb__list_grow_back(void *list, const void *data_ptr, const size_t elem_size) {
     CB_ListHeader *__header = (CB_ListHeader *)list;
-    if (__header == NULL) {
-        __header = calloc(1, sizeof(CB_ListHeader));
-        if (__header == NULL) return NULL;
-        __header->head = NULL;
-        __header->tail = NULL;
-        __header->size = 0;
-    }
+    if (__header == NULL) return __header;
 
-    CB_ListNode *__new = calloc(1, sizeof(CB_ListNode) + elem_size);
+    CB_ListNode *__new = cb_arena_alloc(__header->arena, sizeof(CB_ListNode) + elem_size);
     if (__new == NULL) return __header;
     __new->next = NULL;
     void *__data_ptr = (__new + 1);
@@ -737,9 +736,7 @@ void *cb__list_shrink_front(void *list) {
 
     if (__header->head == NULL) __header->tail = NULL;
 
-    free(__old);
     __header->size--;
-
     return __header;
 }
 
@@ -749,7 +746,6 @@ void *cb__list_shrink_back(void *list) {
 
     // Fast path for single element to avoid traversing/segfaulting
     if (__header->head == __header->tail) {
-        free(__header->tail);
         __header->head = NULL;
         __header->tail = NULL;
         __header->size = 0;
@@ -762,7 +758,6 @@ void *cb__list_shrink_back(void *list) {
         __old = __old->next;
     }
 
-    free(__header->tail);
     __old->next = NULL;
     __header->tail = __old;
     __header->size--;
@@ -774,18 +769,22 @@ void *cb__list_shrink_back(void *list) {
 // Doubly Linked List Implementation
 //------------------------------------------------------------------------------------
 
+void *cb__dlist_init(CB_Arena *arena) {
+    CB_DListHeader *__header = cb_arena_alloc(arena, sizeof(CB_DListHeader));
+    if (__header == NULL) return NULL;
+    __header->head = NULL;
+    __header->tail = NULL;
+    __header->size = 0;
+    __header->arena = arena;
+    return __header;
+}
+
 void *cb__dlist_grow_front(void *dlist, const void *data_ptr, const size_t elem_size) {
     CB_DListHeader *__header = (CB_DListHeader *)dlist;
-    if (__header == NULL) {
-        __header = calloc(1, sizeof(CB_DListHeader));
-        if (__header == NULL) return NULL;
-        __header->head = NULL;
-        __header->tail = NULL;
-        __header->size = 0;
-    }
+    if (__header == NULL) return __header;
 
     // Allocate node + space for the user's data payload
-    CB_DListNode *__new = calloc(1, sizeof(CB_DListNode) + elem_size);
+    CB_DListNode *__new = cb_arena_alloc(__header->arena, sizeof(CB_DListNode) + elem_size);
     if (__new == NULL) return __header;
     __new->next = NULL;
     __new->prev = NULL;
@@ -802,23 +801,17 @@ void *cb__dlist_grow_front(void *dlist, const void *data_ptr, const size_t elem_
         __header->head->prev = __new;
         __header->head = __new;
     }
+    
     __header->size++;
-
     return __header;
 }
 
 void *cb__dlist_grow_back(void *dlist, const void *data_ptr, const size_t elem_size) {
     CB_DListHeader *__header = (CB_DListHeader *)dlist;
-    if (__header == NULL) {
-        __header = calloc(1, sizeof(CB_DListHeader));
-        if (__header == NULL) return NULL;
-        __header->head = NULL;
-        __header->tail = NULL;
-        __header->size = 0;
-    }
+    if (__header == NULL) return __header;
 
     // Allocate node + space for the user's data payload
-    CB_DListNode *__new = calloc(1, sizeof(CB_DListNode) + elem_size);
+    CB_DListNode *__new = cb_arena_alloc(__header->arena, sizeof(CB_DListNode) + elem_size);
     if (__new == NULL) return __header;
     __new->next = NULL;
     __new->prev = NULL;
@@ -833,8 +826,8 @@ void *cb__dlist_grow_back(void *dlist, const void *data_ptr, const size_t elem_s
         __header->tail->next = __new;
         __header->tail = __new;
     }
+    
     __header->size++;
-
     return __header;
 }
 
@@ -851,9 +844,7 @@ void *cb__dlist_shrink_front(void *dlist) {
         __header->tail = NULL;
     }
 
-    free(__old);
     __header->size--;
-
     return __header;
 }
 
@@ -870,9 +861,7 @@ void *cb__dlist_shrink_back(void *dlist) {
         __header->head = NULL;
     }
 
-    free(__old);
     __header->size--;
-
     return __header;
 }
 
