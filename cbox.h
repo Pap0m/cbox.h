@@ -75,6 +75,9 @@ typedef struct {
 
 #define cb_array_size(arr) ((arr) ? CB__ARRAY_HEADER(arr)->size : 0)
 
+#define cb_array_at(arr, idx) \
+    (((arr) && CB__ARRAY_HEADER(arr)->size > 0) ? &(arr)[idx] : NULL)
+
 // Retrieves a properly typed pointer to the first element's data
 #define cb_array_front(arr) \
     (((arr) && CB__ARRAY_HEADER(arr)->size > 0) ? &(arr)[0] : NULL)
@@ -237,8 +240,87 @@ struct CB_DListHeader {
 } while (0)
 
 //------------------------------------------------------------------------------------
+// Circular Array
+//------------------------------------------------------------------------------------
+
+typedef struct {
+    size_t size;
+    size_t capacity;
+    size_t front;
+    size_t back;
+    CB_Arena *arena;
+} CB_CArrayHeader;
+
+// Evaluates to the hidden header by doing pointer math backwards from the user's array pointer
+#define CB__CARRAY_HEADER(carr) ((carr) ? (CB_CArrayHeader *)((char *)(carr) - sizeof(CB_CArrayHeader)) : NULL)
+
+#define cb_carray_new(arena_ptr, type) (type *)cb__carray_init((arena_ptr), sizeof(type))
+
+#define cb_carray_size(carr) ((carr) ? CB__CARRAY_HEADER(carr)->size : 0)
+
+// Retrieves a properly typed pointer to the first element's data
+#define cb_carray_front(carr) \
+    (((carr) && CB__CARRAY_HEADER(carr)->size > 0) ? \
+        &(carr)[CB__CARRAY_HEADER(carr)->front] : NULL)
+
+// Retrieves a properly typed pointer to the last element's data
+#define cb_carray_back(carr) \
+    (((carr) && CB__CARRAY_HEADER(carr)->size > 0) ? \
+        &(carr)[(CB__CARRAY_HEADER(carr)->back - 1 + CB__CARRAY_HEADER(carr)->capacity) % CB__CARRAY_HEADER(carr)->capacity] : NULL)
+
+// Safely iterates over the array. Uses a hidden __i variable to prevent shadowing,
+// and dynamically assigns the current element's address to the user's iterator pointer 'it'.
+#define cb_carray_foreach(carr, it) \
+    for (size_t __i = 0; \
+         __i < cb_carray_size(carr) && ((it) = &(carr)[(CB__CARRAY_HEADER(carr)->front + __i) % CB__CARRAY_HEADER(carr)->capacity], 1); \
+         ++__i)
+    
+#define cb_carray_push_front(carr, val) do { \
+    void *__tmp = cb__carray_grow((carr), sizeof(*(carr))); \
+    if (__tmp) { \
+        (carr) = __tmp; \
+        CB_CArrayHeader *__h = CB__CARRAY_HEADER(carr); \
+        __h->front = (__h->front - 1 + __h->capacity) % __h->capacity; \
+        (carr)[__h->front] = (val); \
+        __h->size++; \
+    } \
+} while (0)
+
+#define cb_carray_push_back(carr, val) do { \
+    void *__tmp = cb__carray_grow((carr), sizeof(*(carr))); \
+    if (__tmp) { \
+        (carr) = __tmp; \
+        CB_CArrayHeader *__h = CB__CARRAY_HEADER(carr); \
+        (carr)[__h->back] = (val); \
+        __h->back = (__h->back + 1) % __h->capacity; \
+        __h->size++; \
+    } \
+} while (0)
+
+#define cb_carray_pop_front(carr) do { \
+    if ((carr) && CB__CARRAY_HEADER(carr)->size > 0) { \
+        CB__CARRAY_HEADER(carr)->front = (CB__CARRAY_HEADER(carr)->front + 1) % CB__CARRAY_HEADER(carr)->capacity; \
+        CB__CARRAY_HEADER(carr)->size--; \
+    } \
+} while (0)
+
+#define cb_carray_pop_back(carr) do { \
+    if ((carr) && CB__CARRAY_HEADER(carr)->size > 0) { \
+        CB__CARRAY_HEADER(carr)->back = (CB__CARRAY_HEADER(carr)->back - 1 + CB__CARRAY_HEADER(carr)->capacity) % CB__CARRAY_HEADER(carr)->capacity; \
+        CB__CARRAY_HEADER(carr)->size--; \
+    } \
+} while (0)
+
+#define cb_carray_free(carr) do { \
+    (carr) = NULL; \
+} while (0)
+
+
+//------------------------------------------------------------------------------------
 // Stack
 //------------------------------------------------------------------------------------
+
+#define cb_stack_new(arena_ptr, type) (type *)cb__array_init((arena_ptr), sizeof(type))
 
 #define cb_stack_size(stk) cb_array_size((stk))
 
@@ -252,44 +334,52 @@ struct CB_DListHeader {
 
 #define cb_stack_pop(stk) cb_array_pop_back((stk))
 
+#define cb_stack_free(stk) cb_array_free((stk))
+
 //------------------------------------------------------------------------------------
 // Queue 
 //------------------------------------------------------------------------------------
 
-#define cb_queue_size(q) cb_list_size((q))
+#define cb_queue_new(arena_ptr, type) (type *)cb__carray_init((arena_ptr), sizeof(type))
 
-#define cb_queue_front(q) cb_list_front((q))
+#define cb_queue_size(q) cb_carray_size((q))
 
-#define cb_queue_back(q) cb_list_back((q))
+#define cb_queue_front(q) cb_carray_front((q))
 
-#define cb_queue_foreach(q, it) cb_list_foreach((q), (it))
+#define cb_queue_back(q) cb_carray_back((q))
 
-#define cb_queue_push(q, val) cb_list_push_back((q), (val))
+#define cb_queue_foreach(q, it) cb_carray_foreach((q), (it))
 
-#define cb_queue_pop(q) cb_list_pop_front((q))
+#define cb_queue_push(q, val) cb_carray_push_back((q), (val))
+
+#define cb_queue_pop(q) cb_carray_pop_front((q))
+
+#define cb_queue_free(q) cb_carray_free((q))
 
 //------------------------------------------------------------------------------------
 // Deque 
 //------------------------------------------------------------------------------------
 
-#define cb_deque_size(dq) cb_list_size((dq))
+#define cb_deque_new(arena_ptr, type) (type *)cb__carray_init((arena_ptr), sizeof(type))
 
-#define cb_deque_front(dq) cb_list_front((dq))
+#define cb_deque_size(dq) cb_carray_size((dq))
 
-#define cb_deque_back(dq) cb_list_back((dq))
+#define cb_deque_front(dq) cb_carray_front((dq))
 
-#define cb_deque_foreach(dq, it) cb_list_foreach((dq), (it))
+#define cb_deque_back(dq) cb_carray_back((dq))
 
-#define cb_deque_push_front(q, val) cb_list_push_front((q), (val))
+#define cb_deque_foreach(dq, it) cb_carray_foreach((dq), (it))
 
-#define cb_deque_push_back(q, val) cb_list_push_back((q), (val))
+#define cb_deque_push_front(dq, val) cb_carray_push_front((dq), (val))
 
-#define cb_deque_pop_front(q) cb_list_pop_front((q))
+#define cb_deque_push_back(dq, val) cb_carray_push_back((dq), (val))
 
-#define cb_deque_pop_back(q) cb_list_pop_back((q))
+#define cb_deque_pop_front(dq) cb_carray_pop_front((dq))
 
-// TODO: Implement a circular array
-// TODO: Improve the queue implementation using the circular array
+#define cb_deque_pop_back(dq) cb_carray_pop_back((dq))
+
+#define cb_deque_free(dq) cb_carray_free((dq))
+
 // TODO: Implement a priority queue
 // TODO: Implement a hash map (using Sip Hash: https://en.wikipedia.org/wiki/SipHash) 
 // TODO: Implement an AA Tree
@@ -315,6 +405,8 @@ void *cb__dlist_grow_back(void *dlist, const void *data_ptr, const size_t elem_s
 void *cb__dlist_grow_front(void *dlist, const void *data_ptr, const size_t elem_size);
 void *cb__dlist_shrink_front(void *dlist);
 void *cb__dlist_shrink_back(void *dlist);
+void *cb__carray_init(CB_Arena *arena, size_t elem_size);
+void *cb__carray_grow(void *carray, size_t elem_size);
 
 #endif // CBOX_H_
 
@@ -863,6 +955,56 @@ void *cb__dlist_shrink_back(void *dlist) {
 
     __header->size--;
     return __header;
+}
+
+//------------------------------------------------------------------------------------
+// Circular Array Implementation
+//------------------------------------------------------------------------------------
+
+void *cb__carray_init(CB_Arena *arena, size_t elem_size) {
+    size_t initial_cap = 128;
+    CB_CArrayHeader *__header = cb_arena_alloc(arena, sizeof(CB_CArrayHeader) + initial_cap * elem_size);
+    if (__header == NULL) return NULL;
+    
+    __header->size = 0;
+    __header->capacity = initial_cap;
+    __header->front = 0;
+    __header->back = 0;
+    __header->arena = arena;
+    
+    return (void *)(__header + 1);
+}
+
+void *cb__carray_grow(void *carray, size_t elem_size) {
+    CB_CArrayHeader *__header = CB__CARRAY_HEADER(carray);
+    if (__header == NULL) return (void *)(__header + 1);
+    
+    if (__header->size >= __header->capacity) {
+        size_t __new_cap = __header->capacity << 1;
+        size_t new_size = sizeof(CB_CArrayHeader) + __new_cap * elem_size;
+        
+        CB_CArrayHeader *__tmp = cb_arena_alloc(__header->arena, new_size);
+        if (__tmp == NULL) return NULL;
+        
+        // Setup new header state
+        __tmp->size = __header->size;
+        __tmp->capacity = __new_cap;
+        __tmp->arena = __header->arena;
+        __tmp->front = 0;
+        __tmp->back = __header->size; // back now points exactly after the unwrapped data
+        
+        // unwrap the elements into the new contiguous space sequentially
+        char *dst = (char *)(__tmp + 1);
+        char *src = (char *)(__header + 1);
+        
+        for (size_t i = 0; i < __header->size; i++) {
+            size_t src_idx = (__header->front + i) % __header->capacity;
+            memcpy(dst + (i * elem_size), src + (src_idx * elem_size), elem_size);
+        }
+        
+        __header = __tmp;
+    }
+    return (void *)(__header + 1);
 }
 
 #endif // CBOX_IMPLEMENTATION
