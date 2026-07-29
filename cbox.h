@@ -39,6 +39,43 @@ void cb_arena_destroy(CB_Arena *arena);
 void cb_smemset(void *const ptr, const size_t len);
 
 //------------------------------------------------------------------------------------
+// Pool Allocator 
+//------------------------------------------------------------------------------------
+
+typedef struct {
+    uint32_t index;
+    uint32_t generation;
+} CB_Handle;
+
+typedef struct {
+    uint32_t generation;
+    uint32_t next_free;
+} CB_Slot;
+
+typedef struct {
+    CB_Slot *slots;
+    size_t elem_size;
+    uint32_t next_free;
+    CB_Arena *arena;
+} CB_Pool;
+
+#define CB__NULL_INDEX UINT32_MAX
+
+// Gets the memory address of the user data payload right after the slot metadata
+#define CB__SLOT_DATA(slt) ((slt) ? ((char *)(slt) + sizeof(CB_Slot)) : NULL)
+
+#define cb_pool_new(arena_ptr, type) cb__pool_init((arena_ptr), sizeof(type))
+
+#define cb_pool_spawn(pool_ptr, ...) \
+    cb__pool_spawn((pool_ptr), &(__VA_ARGS__))
+
+#define cb_pool_get(pool_ptr, type, handle) \
+    ((type *)cb__pool_get((pool_ptr), (handle)))
+
+#define cb_pool_destroy_entity(pool_ptr, handle) \
+    cb__pool_destroy_entity((pool_ptr), (handle))
+
+//------------------------------------------------------------------------------------
 // Default Config Macros
 //------------------------------------------------------------------------------------
 
@@ -443,6 +480,12 @@ typedef struct {
 //====================================================================================
 // These are not meant to be called directly by the user.
 
+
+CB_Pool cb__pool_init(CB_Arena *arena, size_t elem_size);
+CB_Handle cb__pool_spawn(CB_Pool *pool, const void *data_ptr);
+void *cb__pool_get(CB_Pool *pool, CB_Handle handle);
+void cb__pool_destroy_entity(CB_Pool *pool, CB_Handle handle);
+CB_Slot *cb__slot_at(CB_Slot *slots, const size_t elem_size, const size_t index);
 Result cb__result_ok(CB_Arena *arena, const void *data_ptr, size_t elem_size);
 Result cb__result_err(int code, CB_String reason);
 void *cb__array_init(CB_Arena *arena, size_t elem_size);
@@ -776,6 +819,92 @@ void cb_smemset(void *const ptr, const size_t len) {
             ptr_[i] = 0U;
         }
     #endif
+}
+
+//------------------------------------------------------------------------------------
+// Pool Allocator Implementation
+//------------------------------------------------------------------------------------
+
+// Calculates the true memory address of a slot based on the custom stride
+CB_Slot *cb__slot_at(CB_Slot *slots, const size_t elem_size, const size_t index) {
+    if (slots == NULL) return NULL;
+    return (CB_Slot *)((char *)slots + (index * (sizeof(CB_Slot) + elem_size)));
+}
+
+CB_Pool cb__pool_init(CB_Arena *arena, size_t elem_size) {
+    return (CB_Pool) {
+        .slots = cb__array_init(arena, sizeof(CB_Slot) + elem_size),
+        .elem_size = elem_size,
+        .next_free = CB__NULL_INDEX, // no free slots initially 
+        .arena = arena,
+    };
+}
+
+CB_Handle cb__pool_spawn(CB_Pool *pool, const void *data_ptr) {
+    CB_Handle handle = {0};
+    if (pool == NULL || pool->slots == NULL) return handle;
+
+    uint32_t target_index;
+    CB_Slot *slot;
+
+    // Re-use a recycled slot from the free list if available
+    if (pool->next_free != CB__NULL_INDEX) {
+        target_index = pool->next_free;
+        slot = cb__slot_at(pool->slots, pool->elem_size, target_index);
+        
+        // Pop the slot from the free list
+        pool->next_free = slot->next_free;
+    } else {
+        target_index = CB__ARRAY_HEADER(pool->slots)->size;
+
+        pool->slots = cb__array_grow_back(pool->slots, sizeof(CB_Slot) + pool->elem_size);
+        
+        CB__ARRAY_HEADER(pool->slots)->size++;
+
+        slot = cb__slot_at(pool->slots, pool->elem_size, target_index);
+        slot->generation = 1;
+    }
+    
+    // Copy the user's data into the payload arena 
+    if (data_ptr != NULL) {
+        memcpy(CB__SLOT_DATA(slot), data_ptr, pool->elem_size);
+    }
+
+    handle.index = target_index;
+    handle.generation = slot->generation;
+
+    return handle;
+}
+
+void *cb__pool_get(CB_Pool *pool, CB_Handle handle) {
+    if (pool == NULL || pool->slots == NULL) return NULL;
+
+    // Check if index is within the bounds of the underlying array
+    if (handle.index >= CB__ARRAY_HEADER(pool->slots)->size) return NULL;
+
+    CB_Slot *slot = cb__slot_at(pool->slots, pool->elem_size, handle.index);
+
+    // Check if the entity is still alive
+    if (slot->generation != handle.generation) return NULL;
+
+    return CB__SLOT_DATA(slot);
+}
+
+void cb__pool_destroy_entity(CB_Pool *pool, CB_Handle handle) {
+    if (pool == NULL || pool->slots == NULL) return;
+    if (handle.index >= CB__ARRAY_HEADER(pool->slots)->size) return;
+
+    CB_Slot *slot = cb__slot_at(pool->slots, pool->elem_size, handle.index);
+
+    // Ensure the handle matches the current generation
+    if (slot->generation != handle.generation) return;
+
+    // Increment generation to invalidate all old handles currently
+    slot->generation++;
+    
+    // Push the slot to the front of the free list
+    slot->next_free = pool->next_free;
+    pool->next_free = handle.index;
 }
 
 //------------------------------------------------------------------------------------
