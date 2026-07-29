@@ -57,6 +57,57 @@ typedef struct {
 CB_String cb__str_s(const char *s);
 
 //------------------------------------------------------------------------------------
+// Result / Expected System 
+//------------------------------------------------------------------------------------
+
+typedef enum {
+    STATUS_OK,
+    STATUS_ERR
+} Result_Status;
+
+typedef struct {
+    int code;
+    CB_String reason;
+} Error_Payload;
+
+typedef struct {
+    Result_Status status;
+    union {
+        void *ok_value;
+        Error_Payload err;
+    } data;
+} Result;
+
+#define cb_panic(fmt, ...) do { \
+    fprintf(stderr, "PANIC: [%s:%d in %s]: " fmt "\n", __FILE__, __LINE__, __func__, ##__VA_ARGS__); \
+    fflush(stderr); \
+    abort(); \
+} while (0)
+
+#define cb_ok(arena_ptr, val) ({ \
+    typeof(val) __tmp = (val); \
+    cb__result_ok((arena_ptr), &__tmp, sizeof(__tmp)); \
+})    
+
+#define cb_err(code, reason) \
+    cb__result_err((code), cb_str(reason))
+    
+#define cb_is_ok(res) ((res).status == STATUS_OK)
+
+#define cb_is_err(res) ((res).status == STATUS_ERR)
+
+#define cb_extract_into(res, var) \
+    memcpy(&(var), (res).data.ok_value, sizeof(var))
+    
+#define cb_unwrap_or_panic(res, var) do { \
+    if (cb_is_ok(res)) { \
+        memcpy(&(var), (res).data.ok_value, sizeof(var)); \
+    } else { \
+        cb_panic("%.*s", (int)(res).data.err.reason.len, (res).data.err.reason.buf); \
+    } \
+} while (0)
+
+//------------------------------------------------------------------------------------
 // Dynamic Array
 //------------------------------------------------------------------------------------
 // The array API relies on a hidden header placed in memory just before the actual
@@ -392,6 +443,8 @@ typedef struct {
 //====================================================================================
 // These are not meant to be called directly by the user.
 
+Result cb__result_ok(CB_Arena *arena, const void *data_ptr, size_t elem_size);
+Result cb__result_err(int code, CB_String reason);
 void *cb__array_init(CB_Arena *arena, size_t elem_size);
 void *cb__array_grow_back(void *array, size_t elem_size);
 void *cb__array_shrink_back(void *array);
@@ -426,6 +479,25 @@ void *cb__carray_grow(void *carray, size_t elem_size);
 #elif _WIN32
 #include <windows.h>
 #endif
+
+//------------------------------------------------------------------------------------
+// Result Implementation
+//------------------------------------------------------------------------------------
+
+Result cb__result_ok(CB_Arena *arena, const void *data_ptr, size_t elem_size) {
+    Result r = {0};
+    r.status = STATUS_OK;
+    r.data.ok_value = cb_arena_alloc(arena, elem_size);
+    if (r.data.ok_value) memcpy(r.data.ok_value, data_ptr, elem_size);
+    return r;
+}
+
+Result cb__result_err(int code, CB_String reason) {
+    return (Result) {
+        .status = STATUS_ERR,
+        .data.err = { .code = code, .reason = reason }
+    };
+}
 
 //------------------------------------------------------------------------------------
 // Allocator Implementation
