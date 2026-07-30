@@ -94,6 +94,18 @@ typedef struct {
 CB_String cb__str_s(const char *s);
 
 //------------------------------------------------------------------------------------
+// File I/O 
+//------------------------------------------------------------------------------------
+
+bool cb_file_exists(const char *path);
+bool cb_read_file(CB_Arena *arena, const char *path, CB_String *str);
+bool cb_write_file(const char *path, CB_String str);
+bool cb_append_to_file(const char *path, CB_String str);
+bool cb_rename_file(const char *old_path, const char *new_path);
+bool cb_copy_file(const char *src, const char *dst);
+bool cb_delete_file(const char *path);
+
+//------------------------------------------------------------------------------------
 // Result / Expected System 
 //------------------------------------------------------------------------------------
 
@@ -523,6 +535,8 @@ void *cb__carray_grow(void *carray, size_t elem_size);
 #include <windows.h>
 #endif
 
+#define cb_defer goto defer;
+
 //------------------------------------------------------------------------------------
 // Result Implementation
 //------------------------------------------------------------------------------------
@@ -916,6 +930,140 @@ CB_String cb__str_s(const char *s) {
     str.buf = (char *)s;
     str.len = (s == NULL) ? 0 : strlen(s);
     return str;
+}
+
+//------------------------------------------------------------------------------------
+// File I/O Implementation
+//------------------------------------------------------------------------------------
+
+bool cb_file_exists(const char *path) {
+    if (path == NULL) return false;
+
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    // Check that exists and that actually it is a file
+    return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
+#else 
+    return access(path, F_OK) == 0;
+#endif
+}
+
+bool cb_read_file(CB_Arena *arena, const char *path, CB_String *str) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) cb_defer;
+    
+    long long size = 0;
+    if (fseek(f, 0L, SEEK_END) != 0) cb_defer;
+#ifdef _WIN32
+    size = _telli64(_fileno(f));
+#else 
+    size = ftell(f);
+#endif
+    if (size < 0) cb_defer;
+    if (fseek(f, 0L, SEEK_SET) != 0) cb_defer;
+
+    size_t old_len = str->len;
+    size_t file_size = (size_t)size;
+    size_t new_len = old_len + file_size;
+
+    char *buffer = (char *)cb_arena_alloc(arena, new_len + 1);
+    if (buffer == NULL) cb_defer;
+
+    if (str->buf != NULL && str->len > 0) {
+        memcpy(buffer, str->buf, old_len);
+    }
+    
+    if (fread(buffer + old_len, 1, file_size, f) != file_size) cb_defer;
+    if (ferror(f)) cb_defer;
+
+    buffer[new_len] = '\0';
+
+    fclose(f);
+
+    str->buf = buffer;
+    str->len = new_len;
+    
+    return true;
+
+defer:
+    if (f) fclose(f);
+    return false;
+}
+
+bool cb_write_file(const char *path, CB_String str) {
+   FILE *f = fopen(path, "wb"); 
+   if (f == NULL) cb_defer;
+
+   if (str.buf != NULL &&str.len > 0) {
+       if (fwrite(str.buf, 1, str.len, f) != str.len) cb_defer;
+   }
+
+   fclose(f);
+   return true;
+
+defer:
+    if (f) fclose(f);
+    return false;
+}
+
+bool cb_append_to_file(const char *path, CB_String str) {
+    FILE *f = fopen(path, "ab");
+    if (f == NULL) cb_defer;
+
+    if (str.buf != NULL && str.len > 0) {
+        if (fwrite(str.buf, 1, str.len, f) != str.len) cb_defer;
+    }
+    
+    fclose(f);
+    return true;
+    
+defer:
+    if (f) fclose(f);
+    return false;
+}
+
+bool cb_rename_file(const char *old_path, const char *new_path) {
+    if (old_path == NULL || new_path == NULL) return false;
+    
+    if (rename(old_path, new_path) == 0) return true;
+
+    return false;
+}
+
+bool cb_copy_file(const char *src, const char *dst) {
+    FILE *f_src = fopen(src, "rb");
+    FILE *f_dst = NULL;
+    
+    if (f_src == NULL) cb_defer;
+    
+    f_dst = fopen(dst, "wb");
+    if (f_dst == NULL) cb_defer;
+
+    char buffer[4096];
+    size_t bytes_read;
+
+    // Stream the file in chunks to avoid allocating a massive buffer for large files
+    while ((bytes_read = fread(buffer, 1, sizeof(buffer), f_src)) > 0) {
+        if (fwrite(buffer, 1, bytes_read, f_dst) != bytes_read) cb_defer;
+    }
+
+    if (ferror(f_src)) cb_defer;
+
+    fclose(f_src);
+    fclose(f_dst);
+    return true;
+    
+defer:
+    if (f_src) fclose(f_src);
+    if (f_dst) fclose(f_dst);
+    return false;
+}
+
+bool cb_delete_file(const char *path) {
+    if (path == NULL) return false;
+    if (remove(path) == 0) return true;
+
+    return false;
 }
 
 //------------------------------------------------------------------------------------
