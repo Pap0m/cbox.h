@@ -6,6 +6,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+//------------------------------------------------------------------------------------
+// Default Config Macros
+//------------------------------------------------------------------------------------
+
+#define CBAIPDEF
+#define CBINTDEF 
+#define CBUTILDEF
+
 //====================================================================================
 // CBOX PUBLIC API
 //====================================================================================
@@ -31,12 +39,12 @@ struct CB_Arena {
     CB_ArenaSnapshot *snapshot_stack;
 };
 
-void *cb_arena_alloc(CB_Arena *arena, size_t req_size);
-void cb_arena_clear(CB_Arena *arena);
-void cb_arena_mark(CB_Arena *arena);
-void cb_arena_release(CB_Arena *arena);
-void cb_arena_destroy(CB_Arena *arena);
-void cb_smemset(void *const ptr, const size_t len);
+CBAIPDEF void *cb_arena_alloc(CB_Arena *arena, size_t req_size);
+CBAIPDEF void cb_arena_clear(CB_Arena *arena);
+CBAIPDEF void cb_arena_mark(CB_Arena *arena);
+CBAIPDEF void cb_arena_release(CB_Arena *arena);
+CBAIPDEF void cb_arena_destroy(CB_Arena *arena);
+CBAIPDEF void cb_smemset(void *const ptr, const size_t len);
 
 //------------------------------------------------------------------------------------
 // Pool Allocator 
@@ -74,11 +82,6 @@ typedef struct {
 
 #define cb_pool_destroy_entity(pool_ptr, handle) \
     cb__pool_destroy_entity((pool_ptr), (handle))
-
-//------------------------------------------------------------------------------------
-// Default Config Macros
-//------------------------------------------------------------------------------------
-
 
 //------------------------------------------------------------------------------------
 // String
@@ -480,41 +483,132 @@ typedef struct {
 
 #define cb_deque_free(dq) cb_carray_free((dq))
 
-// TODO: Implement a priority queue
-// TODO: Implement a hash map (using Sip Hash: https://en.wikipedia.org/wiki/SipHash) 
-// TODO: Implement an AA Tree
-// TODO: Implement a B+ Tree
+//------------------------------------------------------------------------------------
+// HashMap Implementation
+//------------------------------------------------------------------------------------
 
+typedef struct {
+    uint8_t state;
+    uint64_t hash;
+    CB_String key;
+} CB_HashSlot;
 
+typedef struct {
+    size_t size;
+    size_t tombstones;
+    size_t capacity;
+    uint8_t key[16];
+    CB_Arena *arena;
+} CB_HashMapHeader;
+
+// Evaluates to the hidden header by doing pointer math backwards from the user's array pointer
+#define CB__HASHMAP_HEADER(hm) ((hm) ? (CB_HashMapHeader *)((char *)(hm) - sizeof(CB_HashMapHeader)) : NULL)
+
+#define cb_hashmap_new(arena_ptr, type) (type *)cb__hashmap_init((arena_ptr), sizeof(type))
+
+#define cb_hashmap_size(hm) ((hm) ? CB__HASHMAP_HEADER(hm)->size : 0)
+
+#define cb_hashmap_at(hm, idx) \
+    (((hm) && CB__HASHMAP_HEADER(hm)->size > 0) ? &(hm)[idx] : NULL)
+
+#define cb_hashmap_foreach(hm, it) \
+    for (size_t __i = 0; \
+            __i < ((hm) ? CB__HASHMAP_HEADER(hm)->capacity : 0) && (((it) = &(hm)[__i]), 1); \
+            ++__i) \
+        if ((it)->slot.state == CB__SLOT_OCCUPIED)
+
+#define cb_hashmap_put(hm, k, v) do { \
+    uint64_t __h; \
+    if (cb__hash_string(&__h, CB__HASHMAP_HEADER(hm)->key, 16, (k))) { \
+        void *__tmp = cb__hashmap_grow_back((hm), sizeof(*(hm))); \
+        if (__tmp) (hm) = __tmp; \
+        size_t __cap = CB__HASHMAP_HEADER(hm)->capacity; \
+        size_t __idx = __h & (__cap - 1); \
+        size_t __target = __cap; \
+        while ((hm)[__idx].slot.state != CB__SLOT_EMPTY) { \
+            if ((hm)[__idx].slot.state == CB__SLOT_OCCUPIED && (hm)[__idx].slot.hash == __h && \
+                (hm)[__idx].slot.key.len == (k).len && memcmp((hm)[__idx].slot.key.buf, (k).buf, (k).len) == 0) { \
+                __target = __idx; \
+                break; \
+            } \
+            if ((hm)[__idx].slot.state == CB__SLOT_TOMBSTONE && __target == __cap) { \
+                __target = __idx; \
+            } \
+            __idx = (__idx + 1) & (__cap - 1); \
+        } \
+        if (__target == __cap) __target = __idx; \
+        if ((hm)[__target].slot.state == CB__SLOT_EMPTY) { \
+            CB__HASHMAP_HEADER(hm)->size++; \
+        } else if ((hm)[__target].slot.state == CB__SLOT_TOMBSTONE) { \
+            CB__HASHMAP_HEADER(hm)->size++; \
+            CB__HASHMAP_HEADER(hm)->tombstones--; \
+        } \
+        (hm)[__target].slot.state = CB__SLOT_OCCUPIED; \
+        (hm)[__target].slot.hash = __h; \
+        (hm)[__target].slot.key = (k); \
+        (hm)[__target].val = (v); \
+    } \
+} while (0)
+
+#define cb_hashmap_get(hm, k) \
+    (((hm) && CB__HASHMAP_HEADER(hm)->size > 0) ? (typeof(&(hm)[0]))cb__hashmap_get((hm), sizeof(*(hm)), (k)) : NULL)
+    
+#define cb_hashmap_remove(hm, k) do { \
+    typeof(&(hm)[0]) __target = cb_hashmap_get((hm), (k)); \
+    if (__target) { \
+        __target->slot.state = CB__SLOT_TOMBSTONE; \
+        CB__HASHMAP_HEADER(hm)->size--; \
+        CB__HASHMAP_HEADER(hm)->tombstones++; \
+    } \
+} while(0)
+
+#define cb_hashmap_free(hm) do { \
+    (hm) = NULL; \
+} while (0)
+
+//====================================================================================
+// CBOX UTILS DECLARATIONS
+//====================================================================================
+
+CBUTILDEF bool cb_generate_128bit_key(void *key, size_t key_size);
+CBUTILDEF bool cb_generate_256bit_key(void *key, size_t key_size);
+CBUTILDEF bool cb_generate_512bit_key(void *key, size_t key_size);
+CBUTILDEF uint8_t cb_pack_8bit_le(const uint8_t *p, size_t size);
+CBUTILDEF uint16_t cb_pack_16bit_le(const uint8_t *p, size_t size);
+CBUTILDEF uint32_t cb_pack_32bit_le(const uint8_t *p, size_t size);
+CBUTILDEF uint64_t cb_pack_64bit_le(const uint8_t *p, size_t size);
 
 //====================================================================================
 // CBOX INTERNAL DECLARATIONS
 //====================================================================================
 // These are not meant to be called directly by the user.
 
-
-CB_Pool cb__pool_init(CB_Arena *arena, size_t elem_size);
-CB_Handle cb__pool_spawn(CB_Pool *pool, const void *data_ptr);
-void *cb__pool_get(CB_Pool *pool, CB_Handle handle);
-void cb__pool_destroy_entity(CB_Pool *pool, CB_Handle handle);
-CB_Slot *cb__slot_at(CB_Slot *slots, const size_t elem_size, const size_t index);
-Result cb__result_ok(CB_Arena *arena, const void *data_ptr, size_t elem_size);
-Result cb__result_err(int code, CB_String reason);
-void *cb__array_init(CB_Arena *arena, size_t elem_size);
-void *cb__array_grow_back(void *array, size_t elem_size);
-void *cb__array_shrink_back(void *array);
-void *cb__list_init(CB_Arena *arena);
-void *cb__list_grow_back(void *list, const void *data_ptr, const size_t elem_size);
-void *cb__list_grow_front(void *list, const void *data_ptr, const size_t elem_size);
-void *cb__list_shrink_front(void *list);
-void *cb__list_shrink_back(void *list);
-void *cb__dlist_init(CB_Arena *arena);
-void *cb__dlist_grow_back(void *dlist, const void *data_ptr, const size_t elem_size);
-void *cb__dlist_grow_front(void *dlist, const void *data_ptr, const size_t elem_size);
-void *cb__dlist_shrink_front(void *dlist);
-void *cb__dlist_shrink_back(void *dlist);
-void *cb__carray_init(CB_Arena *arena, size_t elem_size);
-void *cb__carray_grow(void *carray, size_t elem_size);
+CBINTDEF CB_Pool cb__pool_init(CB_Arena *arena, size_t elem_size);
+CBINTDEF CB_Handle cb__pool_spawn(CB_Pool *pool, const void *data_ptr);
+CBINTDEF void *cb__pool_get(CB_Pool *pool, CB_Handle handle);
+CBINTDEF void cb__pool_destroy_entity(CB_Pool *pool, CB_Handle handle);
+CBINTDEF CB_Slot *cb__slot_at(CB_Slot *slots, const size_t elem_size, const size_t index);
+CBINTDEF Result cb__result_ok(CB_Arena *arena, const void *data_ptr, size_t elem_size);
+CBINTDEF Result cb__result_err(int code, CB_String reason);
+CBINTDEF void *cb__array_init(CB_Arena *arena, size_t elem_size);
+CBINTDEF void *cb__array_grow_back(void *array, size_t elem_size);
+CBINTDEF void *cb__array_shrink_back(void *array);
+CBINTDEF void *cb__list_init(CB_Arena *arena);
+CBINTDEF void *cb__list_grow_back(void *list, const void *data_ptr, const size_t elem_size);
+CBINTDEF void *cb__list_grow_front(void *list, const void *data_ptr, const size_t elem_size);
+CBINTDEF void *cb__list_shrink_front(void *list);
+CBINTDEF void *cb__list_shrink_back(void *list);
+CBINTDEF void *cb__dlist_init(CB_Arena *arena);
+CBINTDEF void *cb__dlist_grow_back(void *dlist, const void *data_ptr, const size_t elem_size);
+CBINTDEF void *cb__dlist_grow_front(void *dlist, const void *data_ptr, const size_t elem_size);
+CBINTDEF void *cb__dlist_shrink_front(void *dlist);
+CBINTDEF void *cb__dlist_shrink_back(void *dlist);
+CBINTDEF void *cb__carray_init(CB_Arena *arena, size_t elem_size);
+CBINTDEF void *cb__carray_grow(void *carray, size_t elem_size);
+CBINTDEF void *cb__hashmap_init(CB_Arena *arena, size_t elem_size);
+CBINTDEF void *cb__hashmap_grow_back(void *hashmap, size_t elem_size);
+CBINTDEF void *cb__hashmap_get(void *hashmap, size_t elem_size, CB_String key);
+CBINTDEF bool cb__hash_string(uint64_t *hash_out, uint8_t *key, size_t key_size, const CB_String str);
 
 #endif // CBOX_H_
 
@@ -531,8 +625,11 @@ void *cb__carray_grow(void *carray, size_t elem_size);
 
 #ifdef __linux__
 #include <sys/mman.h>
+#include <sys/random.h>
 #elif _WIN32
 #include <windows.h>
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
 #endif
 
 #define cb_defer goto defer;
@@ -735,7 +832,9 @@ void cb_arena_release(CB_Arena *arena) {
     // pop the stack ptr one level
     arena->snapshot_stack = snapshot->prev;
 
+#ifdef CBOX_SECURE_ZEROED_MEMORY
     size_t old_offset = arena->offset;
+#endif
 
     // rewind arena
     arena->current = snapshot_chunk;
@@ -808,8 +907,6 @@ void cb_arena_destroy(CB_Arena *arena) {
         munmap((void *)curr->base, curr->size);
 #elif _WIN32
         VirtualFree((void *)curr->base, curr->size, MEM_RELEASE);
-#else
-        exit(1);
 #endif
         curr = next;
     }
@@ -943,7 +1040,7 @@ bool cb_file_exists(const char *path) {
     DWORD attr = GetFileAttributesA(path);
     // Check that exists and that actually it is a file
     return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
-#else 
+#elif __linux__
     return access(path, F_OK) == 0;
 #endif
 }
@@ -956,7 +1053,7 @@ bool cb_read_file(CB_Arena *arena, const char *path, CB_String *str) {
     if (fseek(f, 0L, SEEK_END) != 0) cb_defer;
 #ifdef _WIN32
     size = _telli64(_fileno(f));
-#else 
+#elif __linux__ 
     size = ftell(f);
 #endif
     if (size < 0) cb_defer;
@@ -1355,5 +1452,279 @@ void *cb__carray_grow(void *carray, size_t elem_size) {
     }
     return (void *)(__header + 1);
 }
+
+//------------------------------------------------------------------------------------
+// HashMap Implementation
+//------------------------------------------------------------------------------------
+
+#define CB__SLOT_EMPTY     0
+#define CB__SLOT_OCCUPIED  1
+#define CB__SLOT_TOMBSTONE 2
+
+void *cb__hashmap_init(CB_Arena *arena, size_t elem_size) {
+    uint8_t key[16] = {0};
+    if (!cb_generate_128bit_key(key, sizeof(key))) return NULL;
+    size_t initial_cap = 128;
+    CB_HashMapHeader *__header = cb_arena_alloc(arena, sizeof(CB_HashMapHeader) + initial_cap * elem_size);
+    if (__header == NULL) return NULL;
+    __header->size = 0;
+    __header->capacity = initial_cap;
+    memcpy(__header->key, key, sizeof(key));
+    __header->arena = arena;
+    return (void *)(__header + 1);
+}
+
+void *cb__hashmap_grow_back(void *hashmap, size_t elem_size) {
+    CB_HashMapHeader *__header = CB__HASHMAP_HEADER(hashmap);
+    if (__header == NULL) return (void *)(__header + 1);
+
+    double load_factor = (double)(__header->size + __header->tombstones) / (double)__header->capacity;
+    
+    if (load_factor >= 0.70) {
+        size_t __new_cap = __header->capacity << 1;
+        size_t new_size = sizeof(CB_HashMapHeader) + __new_cap * elem_size;
+        
+        CB_HashMapHeader *__tmp = cb_arena_alloc(__header->arena, new_size);
+        if (__tmp == NULL) return NULL;
+        
+        // 0 corresponds to CB__SLOT_EMPTY
+        memset(__tmp + 1, 0, __new_cap * elem_size);
+        
+        __tmp->size = 0;
+        __tmp->tombstones = 0;
+        __tmp->capacity = __new_cap;
+        __tmp->arena = __header->arena;
+        memcpy(__tmp->key, __header->key, sizeof(__header->key));
+
+        // rehashing
+        CB_HashSlot *old_slots = (CB_HashSlot *)(__header + 1);
+        char *new_array = (char *)(__tmp + 1);
+
+        for (size_t i = 0; i < __header->capacity; ++i) {
+            CB_HashSlot *old_slot = (CB_HashSlot *)((char *)old_slots + (i * elem_size));
+          
+            // Only rehash currently occupied slots and discard tombstones entirely 
+            if (old_slot->state == CB__SLOT_OCCUPIED) {
+                size_t idx = old_slot->hash & (__new_cap - 1);
+                CB_HashSlot *new_slot = (CB_HashSlot *)(new_array + (idx * elem_size));
+
+                while (new_slot->state != CB__SLOT_EMPTY) {
+                    idx = (idx + 1) & (__new_cap - 1);
+                    new_slot = (CB_HashSlot *)(new_array + (idx * elem_size));
+                }
+
+                // copy the entire struct
+                memcpy(new_slot, old_slot, elem_size);
+                __tmp->size++;
+            }
+        }
+        return (void *)new_array;
+    }
+    return (void *)(__header + 1);
+}
+
+void *cb__hashmap_get(void *hashmap, size_t elem_size, CB_String key) {
+    CB_HashMapHeader *__header = CB__HASHMAP_HEADER(hashmap);
+    if (__header == NULL || __header->size == 0) return NULL;
+
+    uint64_t __h;
+    if (!cb__hash_string(&__h, __header->key, sizeof(__header->key), key)) return NULL;
+
+    size_t __cap = __header->capacity;
+    size_t __idx = __h & (__cap - 1);
+    char *array = (char *)(__header + 1);
+
+    while (1) {
+        CB_HashSlot *slot = (CB_HashSlot *)(array + (__idx * elem_size));
+
+        // Stop probing if we hit an empty slot
+        if (slot->state == CB__SLOT_EMPTY) return NULL;
+        
+        // Only return if it's occupied and the keys match exactly
+        if (slot->state == CB__SLOT_OCCUPIED && slot->hash == __h && 
+            slot->key.len == key.len && memcmp(slot->key.buf, key.buf, key.len) == 0) {
+            return (void *)slot;
+        }
+        
+        __idx = (__idx + 1) & (__cap - 1);
+    }
+    return NULL;
+}
+
+// Macro for circular left shift (Rotation)
+#define CB__ROTL(x, b) (uint64_t)((x) = ((x) << (b)) | ((x) >> (64 - (b))))
+
+// SipRound Macro
+#define CB__SIPROUND do { \
+    /* Vertical Mix */ \
+    /* Addition */ \
+    v0 += v1; \
+    v2 += v3; \
+    /* Rotation */ \
+    CB__ROTL(v1, 13); \
+    CB__ROTL(v3, 16); \
+    /* XOR */ \
+    v1 ^= v0; \
+    v3 ^= v2; \
+    /* Rotate v0 */ \
+    CB__ROTL(v0, 32); \
+    /* Horizontal Mix */ \
+    /* Addition */ \
+    v2 += v1; \
+    v0 += v3; \
+    /* Rotation */ \
+    CB__ROTL(v1, 17); \
+    CB__ROTL(v3, 21); \
+    /* XOR */ \
+    v1 ^= v2; \
+    v3 ^= v0; \
+    /* Rotate v2 */ \
+    CB__ROTL(v2, 32); \
+} while (0)
+
+bool cb__hash_string(uint64_t *hash_out, uint8_t *key, size_t key_size, const CB_String str) {
+    if (key_size != 16) return false;
+
+    const uint64_t k0 = cb_pack_64bit_le(key, key_size / 2);
+    
+    const uint64_t k1 = cb_pack_64bit_le(key + 8, key_size / 2);
+
+    uint64_t v0 = k0 ^ 0x736f6d6570736575;
+    uint64_t v1 = k1 ^ 0x646f72616e646f6d;
+    uint64_t v2 = k0 ^ 0x6c7967656e657261;
+    uint64_t v3 = k1 ^ 0x7465646279746573;
+    
+    size_t left = str.len % 8;
+    const uint8_t *ptr = (const uint8_t *)str.buf;
+    const uint8_t *end = ptr + (str.len - (left));
+
+    while (ptr < end) {
+        // pack it into a one 8 byte unsigned integer
+        uint64_t mi = cb_pack_64bit_le(ptr, 8);
+
+        // pre-mix 
+        v3 ^= mi;
+
+        CB__SIPROUND;
+        CB__SIPROUND;
+
+        // post-mix
+        v0 ^= mi;
+
+        // move to the next 8 bytes
+        ptr += 8;
+    }
+
+    // if str is less than 8 bytes
+    uint64_t b = ((uint64_t)(str.len & 0xFF)) << 56;
+    switch (left) {
+        case 7: b |= ((uint64_t)ptr[6]) << 48; __attribute__((fallthrough));
+        case 6: b |= ((uint64_t)ptr[5]) << 40; __attribute__((fallthrough));
+        case 5: b |= ((uint64_t)ptr[4]) << 32; __attribute__((fallthrough));
+        case 4: b |= ((uint64_t)ptr[3]) << 24; __attribute__((fallthrough));
+        case 3: b |= ((uint64_t)ptr[2]) << 16; __attribute__((fallthrough));
+        case 2: b |= ((uint64_t)ptr[1]) << 8; __attribute__((fallthrough));
+        case 1: b |= ((uint64_t)ptr[0]); __attribute__((fallthrough));
+        case 0: break;
+    }
+
+    v3 ^= b;
+    CB__SIPROUND;
+    CB__SIPROUND;
+    v0 ^= b;
+
+    v2 ^= 0xFF;
+
+    CB__SIPROUND;
+    CB__SIPROUND;
+    CB__SIPROUND;
+    CB__SIPROUND;
+
+    *hash_out = v0 ^ v1 ^ v2 ^ v3;
+    
+    return true;
+}
+
+//====================================================================================
+// CBOX UTILS IMPLEMENTATION 
+//====================================================================================
+
+bool cb_generate_128bit_key(void *key, size_t key_size) {
+    if (key_size != 16) return false;
+#ifdef __linux__
+    ssize_t size = getrandom(key, key_size, GRND_NONBLOCK);
+    if (size < 16) return false;
+#elif _WIN32
+    NTSTATUS status = BCryptGenRandom(0, key, key_size, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (status != STATUS_SUCCESS) return false;
+#endif 
+    return true;
+}
+
+bool cb_generate_256bit_key(void *key, size_t key_size) {
+    if (key_size != 32) return false;
+#ifdef __linux__
+    ssize_t size = getrandom(key, key_size, GRND_NONBLOCK);
+    if (size < 32) return false;
+#elif _WIN32
+    NTSTATUS status = BCryptGenRandom(0, key, key_size, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (status != STATUS_SUCCESS) return false;
+#endif 
+    return true;
+}
+
+bool cb_generate_512bit_key(void *key, size_t key_size) {
+    if (key_size != 64) return false;
+#ifdef __linux__
+    ssize_t size = getrandom(key, key_size, GRND_NONBLOCK);
+    if (size < 64) return false;
+#elif _WIN32
+    NTSTATUS status = BCryptGenRandom(0, key, key_size, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (status != STATUS_SUCCESS) return false;
+#endif 
+    return true;
+}
+
+uint8_t cb_pack_8bit_le(const uint8_t *p, size_t size) {
+    uint8_t packed = 0;
+    size_t limit = size < sizeof(packed) ? size : sizeof(packed);
+    for (size_t i = 0; i < limit; ++i) {
+        packed |= ((uint8_t)p[i] << (i * 8));
+    }
+    return packed;
+}
+
+uint16_t cb_pack_16bit_le(const uint8_t *p, size_t size) {
+    uint16_t packed = 0;
+    size_t limit = size < sizeof(packed) ? size : sizeof(packed);
+    for (size_t i = 0; i < limit; ++i) {
+        packed |= ((uint16_t)p[i] << (i * 8));
+    }
+    return packed;
+}
+
+uint32_t cb_pack_32bit_le(const uint8_t *p, size_t size) {
+    uint32_t packed = 0;
+    size_t limit = size < sizeof(packed) ? size : sizeof(packed);
+    for (size_t i = 0; i < limit; ++i) {
+        packed |= ((uint32_t)p[i] << (i * 8));
+    }
+    return packed;
+}
+
+uint64_t cb_pack_64bit_le(const uint8_t *p, size_t size) {
+    uint64_t packed = 0;
+    size_t limit = size < sizeof(packed) ? size : sizeof(packed);
+    for (size_t i = 0; i < limit; ++i) {
+        packed |= ((uint64_t)p[i] << (i * 8));
+    }
+    return packed;
+}
+
+
+// TODOS:
+// TODO: Implement a zip zip Tree
+// TODO: Implement a priority queue
+// TODO: Implement an AST Tree
 
 #endif // CBOX_IMPLEMENTATION
